@@ -4,8 +4,20 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService     = game:GetService("TweenService")
 local RS               = game:GetService("ReplicatedStorage")
 local LocalPlayer      = Players.LocalPlayer
+
 -- ============================================================
--- Anti Gameplay Paused (Auto Aktif saat Execute)
+-- [FITUR INSTAN] Instant Proximity Prompt (HoldDuration = 0)
+-- ============================================================
+local function SPAM_fixPrompt(obj)
+    if obj:IsA("ProximityPrompt") then
+        obj.HoldDuration = 0
+    end
+end
+for _, obj in ipairs(workspace:GetDescendants()) do SPAM_fixPrompt(obj) end
+workspace.DescendantAdded:Connect(SPAM_fixPrompt)
+
+-- ============================================================
+-- Anti Gameplay Paused
 -- ============================================================
 task.spawn(function()
     while true do
@@ -23,7 +35,6 @@ task.spawn(function()
                 game:GetService("UserInputService"):GetFocusedTextBox()
             end
         end)
-        -- Anti pause utama
         pcall(function()
             local coregui = game:GetService("CoreGui")
             local topbar = coregui:FindFirstChild("TopBarApp")
@@ -596,33 +607,39 @@ MakeButton("Run Server (WM_Req)", function()
 end)
 
 -- ============================================================
--- MODIFIED: Brutal (Optimized Anti-Lag & 5 Million Coordinate)
+-- MODIFIED: Brutal (Instan + Cache Gerobak 5 Detik)
 -- ============================================================
 MakeSection("Brutal")
 
 local wBrut_enabled = false
 local wBrut_lastPax = nil
+local wBrut_cachedModel = nil 
+local wBrut_cacheTime = 0
 
--- KOORDINAT DIUBAH MENJADI 5 JUTA
 local TARGET_CFRAME = CFrame.new(5000000, 5000000, 5000000)
 local TARGET_POS    = TARGET_CFRAME.Position
 
--- [OPTIMASI ANTI-LAG] Fungsi mencari penumpang tanpa scan seluruh map
 local function wBrut_getPax()
     local char = LocalPlayer.Character
     local myHum = char and char:FindFirstChildOfClass("Humanoid")
     local mySeat = myHum and myHum.SeatPart
-    local myModel = mySeat and mySeat.Parent
     
-    if not myModel then return nil end -- Jika kita tidak sedang di kendaraan, langsung keluar
+    if mySeat then
+        wBrut_cachedModel = mySeat.Parent
+        wBrut_cacheTime = tick()
+    end
+    
+    if not wBrut_cachedModel or not wBrut_cachedModel.Parent or (tick() - wBrut_cacheTime > 5) then 
+        wBrut_cachedModel = nil
+        return nil 
+    end
 
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer then
             local pChar = plr.Character
             local pHum = pChar and pChar:FindFirstChildOfClass("Humanoid")
             local pSeat = pHum and pHum.SeatPart
-            -- Cek apakah penumpang duduk di kendaraan yang SAMA
-            if pSeat and pSeat.Parent == myModel then
+            if pSeat and pSeat.Parent == wBrut_cachedModel then
                 return pChar
             end
         end
@@ -669,17 +686,19 @@ end)
 
 LocalPlayer.CharacterAdded:Connect(function()
     wBrut_lastPax = nil
+    wBrut_cachedModel = nil
 end)
 
 MakeToggle("Brutal (Kirim ke Void)", false, function(state)
     wBrut_enabled = state
     if not state then
         wBrut_lastPax = nil
+        wBrut_cachedModel = nil
     end
 end)
 
 -- ============================================================
--- CHANGED: WalkFling (Tanpa Noclip)
+-- WalkFling
 -- ============================================================
 MakeSection("WalkFling")
 
@@ -723,11 +742,170 @@ MakeToggle("WalkFling", false, function(state)
 end)
 
 -- ============================================================
--- END CHANGED WALKFLING
+-- Anti Fling (Di bawah WalkFling)
 -- ============================================================
+local AF_PLAYER_RADIUS = 80
+local AF_PART_RADIUS   = 30
+local AF_PART_VEL      = 70
+local AF_PART_ANG      = 40
+local AF_VEL_EXTRA     = 120
+local AF_UP_LIMIT      = 150
+local AF_ANG_LIMIT     = 50
+
+local AF_enabled    = false
+local AF_conns      = {}
+local AF_charConns  = setmetatable({}, { __mode = "k" })
+local AF_charParts  = setmetatable({}, { __mode = "k" })
+local AF_isCharPart = setmetatable({}, { __mode = "k" })
+local AF_flipped    = setmetatable({}, { __mode = "k" })
+local AF_softParts  = setmetatable({}, { __mode = "k" })
+
+local AF_overlap = OverlapParams.new()
+AF_overlap.FilterType        = Enum.RaycastFilterType.Exclude
+AF_overlap.MaxParts          = 60
+AF_overlap.RespectCanCollide = false
+local AF_overlapChar = nil
+local AF_safeChar, AF_lastSafe, AF_badStreak = nil, nil, 0
+
+local function AF_trackChar(char)
+    local list = {}
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") then list[#list+1] = d; AF_isCharPart[d] = true end
+    end
+    AF_charParts[char] = list
+    AF_charConns[char] = char.DescendantAdded:Connect(function(d)
+        if d:IsA("BasePart") then list[#list+1] = d; AF_isCharPart[d] = true end
+    end)
+end
+
+local function AF_untrackChar(char)
+    AF_charParts[char] = nil
+    local c = AF_charConns[char]
+    if c then c:Disconnect() end
+    AF_charConns[char] = nil
+end
+
+local function AF_trackPlayer(plr)
+    if plr == LocalPlayer then return end
+    if plr.Character then AF_trackChar(plr.Character) end
+    table.insert(AF_conns, plr.CharacterAdded:Connect(AF_trackChar))
+    table.insert(AF_conns, plr.CharacterRemoving:Connect(AF_untrackChar))
+end
+
+local function AF_applyStates(on)
+    local char = LocalPlayer.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        pcall(function()
+            hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, not on)
+            hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll,     not on)
+        end)
+    end
+end
+
+local function AF_stepped()
+    local char = LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local myPos = hrp.Position
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local c    = plr.Character
+            local list = c and AF_charParts[c]
+            local root = c and c:FindFirstChild("HumanoidRootPart")
+            if list and root and (root.Position - myPos).Magnitude < AF_PLAYER_RADIUS then
+                for i = 1, #list do
+                    local p = list[i]
+                    if p.CanCollide then p.CanCollide = false; AF_flipped[p] = true end
+                end
+            end
+        end
+    end
+
+    if char ~= AF_overlapChar then
+        AF_overlap.FilterDescendantsInstances = { char }
+        AF_overlapChar = char
+    end
+    local myRoot = hrp.AssemblyRootPart
+    local now    = os.clock()
+    local parts  = workspace:GetPartBoundsInRadius(myPos, AF_PART_RADIUS, AF_overlap)
+    for i = 1, #parts do
+        local p = parts[i]
+        if not p.Anchored and not AF_isCharPart[p] and p.AssemblyRootPart ~= myRoot then
+            if p.AssemblyLinearVelocity.Magnitude > AF_PART_VEL
+               or p.AssemblyAngularVelocity.Magnitude > AF_PART_ANG then
+                if p.CanCollide then p.CanCollide = false; AF_softParts[p] = now
+                elseif AF_softParts[p] then AF_softParts[p] = now end
+            end
+        end
+    end
+    for p, t in pairs(AF_softParts) do
+        if now - t > 0.4 then
+            if p.Parent then p.CanCollide = true end
+            AF_softParts[p] = nil
+        end
+    end
+end
+
+local function AF_heartbeat()
+    local char = LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hum) or hum.Health <= 0 then return end
+    if char ~= AF_safeChar then AF_safeChar = char; AF_lastSafe = nil; AF_badStreak = 0 end
+    if hum.SeatPart then AF_lastSafe = nil; return end
+
+    local lv    = hrp.AssemblyLinearVelocity
+    local av    = hrp.AssemblyAngularVelocity
+    local horiz = math.sqrt(lv.X*lv.X + lv.Z*lv.Z)
+    local bad   = horiz > (hum.WalkSpeed + AF_VEL_EXTRA)
+               or lv.Y > AF_UP_LIMIT
+               or av.Magnitude > AF_ANG_LIMIT
+
+    if bad and AF_badStreak < 30 then
+        AF_badStreak += 1
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        if AF_lastSafe then hrp.CFrame = AF_lastSafe end
+    else
+        if not bad then AF_badStreak = 0 end
+        AF_lastSafe = hrp.CFrame
+    end
+end
+
+local function AF_set(on)
+    if on == AF_enabled then return end
+    AF_enabled = on
+    if on then
+        for _, plr in ipairs(Players:GetPlayers()) do AF_trackPlayer(plr) end
+        table.insert(AF_conns, Players.PlayerAdded:Connect(AF_trackPlayer))
+        table.insert(AF_conns, RunService.Stepped:Connect(AF_stepped))
+        table.insert(AF_conns, RunService.Heartbeat:Connect(AF_heartbeat))
+        AF_applyStates(true)
+    else
+        for _, c in ipairs(AF_conns) do c:Disconnect() end
+        AF_conns = {}
+        for ch in pairs(AF_charConns) do AF_untrackChar(ch) end
+        for p in pairs(AF_softParts) do if p.Parent then p.CanCollide = true end end
+        for p in pairs(AF_flipped) do if p.Parent then p.CanCollide = true end end
+        table.clear(AF_softParts); table.clear(AF_flipped); table.clear(AF_isCharPart)
+        AF_safeChar, AF_lastSafe, AF_badStreak, AF_overlapChar = nil, nil, 0, nil
+        AF_applyStates(false)
+    end
+end
+
+MakeToggle("Anti Fling", false, function(state)
+    AF_set(state)
+end)
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    local hum = char:WaitForChild("Humanoid", 10)
+    if hum and AF_enabled then AF_applyStates(true) end
+end)
 
 -- ============================================================
--- Auto Sit (ULTRA FAST + Continuous Scan)
+-- Auto Sit (OPTIMIZED - ANTI DROP FPS)
 -- ============================================================
 MakeSection("Auto Sit")
 
@@ -745,6 +923,20 @@ local wAS = {
     lastWB          = nil
 }
 
+local VEHICLE_PATTERNS_AS = {
+    "wheel.*barrow", "^carriage$", "carriage", "gerobak", "^cart$", "vehicle",
+}
+
+-- [OPTIMASI] Set Anti-Ragdoll cukup sekali di awal
+local function applyAntiRagdoll(hum)
+    if hum then
+        pcall(function()
+            hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+            hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+        end)
+    end
+end
+
 local function wAS_isSeatFree(wbModel, myHum)
     for _, p in ipairs(wbModel:GetDescendants()) do
         if p:IsA("VehicleSeat") or p:IsA("Seat") then
@@ -756,146 +948,79 @@ local function wAS_isSeatFree(wbModel, myHum)
     return true
 end
 
-local function wAS_findPusher(wbModel)
-    local handlesPart = nil
-    pcall(function()
-        for _, p in ipairs(wbModel:GetDescendants()) do
-            if p:IsA("BasePart") and p.Name:lower() == "handles" then
-                handlesPart = p; break
-            end
-        end
-        if not handlesPart then
-            for _, p in ipairs(wbModel:GetDescendants()) do
-                if p:IsA("BasePart") then handlesPart = p; break end
-            end
-        end
-    end)
-    local function humFromPart(part)
-        if not part then return nil end
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= LocalPlayer then
-                local ch = plr.Character
-                if ch and part:IsDescendantOf(ch) then
-                    return ch:FindFirstChildOfClass("Humanoid")
-                end
-            end
-        end
-        return nil
-    end
-    local pusherHum = nil
-    pcall(function()
+local function wAS_isMyWB(wbModel)
+    if not wbModel then return false end
+    local myBackpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if myBackpack and wbModel.Parent == myBackpack then return true end
+    local myChar = LocalPlayer.Character
+    if myChar then
+        if wbModel:IsDescendantOf(myChar) then return true end
         for _, w in ipairs(wbModel:GetDescendants()) do
             if w:IsA("Weld") or w:IsA("WeldConstraint") then
-                pusherHum = humFromPart(w.Part0) or humFromPart(w.Part1)
-                if pusherHum then return end
+                if w.Part0 and w.Part0:IsDescendantOf(myChar) then return true end
+                if w.Part1 and w.Part1:IsDescendantOf(myChar) then return true end
             end
         end
-    end)
-    if pusherHum then return pusherHum end
-    pcall(function()
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= LocalPlayer then
-                local ch = plr.Character
-                if ch then
-                    for _, w in ipairs(ch:GetDescendants()) do
-                        if w:IsA("Weld") or w:IsA("WeldConstraint") then
-                            local p0inWB = w.Part0 and w.Part0:IsDescendantOf(wbModel)
-                            local p1inWB = w.Part1 and w.Part1:IsDescendantOf(wbModel)
-                            if p0inWB or p1inWB then
-                                pusherHum = ch:FindFirstChildOfClass("Humanoid")
-                                return
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end)
-    if pusherHum then return pusherHum end
-    if handlesPart then
-        local nearDist = 10
-        pcall(function()
-            for _, plr in ipairs(Players:GetPlayers()) do
-                if plr ~= LocalPlayer then
-                    local ch   = plr.Character
-                    local root = ch and ch:FindFirstChild("HumanoidRootPart")
-                    if root then
-                        local d = (root.Position - handlesPart.Position).Magnitude
-                        if d < nearDist then
-                            nearDist  = d
-                            pusherHum = ch:FindFirstChildOfClass("Humanoid")
-                        end
-                    end
-                end
-            end
-        end)
-    end
-    return pusherHum
-end
-
-local function wAS_humToPlayerName(hum)
-    if not hum then return nil end
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer then
-            local ch = plr.Character
-            if ch and ch:FindFirstChildOfClass("Humanoid") == hum then
-                return plr.Name
+        for _, w in ipairs(myChar:GetDescendants()) do
+            if w:IsA("Weld") or w:IsA("WeldConstraint") then
+                if w.Part0 and w.Part0:IsDescendantOf(wbModel) then return true end
+                if w.Part1 and w.Part1:IsDescendantOf(wbModel) then return true end
             end
         end
     end
-    return nil
+    return false
 end
 
-local VEHICLE_PATTERNS_AS = {
-    "wheel.*barrow", "^carriage$", "carriage", "gerobak", "^cart$", "vehicle",
-}
-
+-- [OPTIMASI BESAR] Ubah pencarian gerobak dari seluruh map, jadi hanya ngecek Player lain
 local function wAS_findNearestWB(root, maxDist)
     local char  = LocalPlayer.Character
     local myHum = char and char:FindFirstChildOfClass("Humanoid")
     if myHum and myHum.SeatPart then
         local seatTool = myHum.SeatPart:FindFirstAncestorOfClass("Tool")
-        if seatTool then return seatTool end
+        if seatTool and not wAS_isMyWB(seatTool) then return seatTool end
     end
+    
     local best, bestDist = nil, maxDist
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj:IsA("Tool") then
-            local lname = obj.Name:lower()
-            local isVehicle = false
-            for _, pat in ipairs(VEHICLE_PATTERNS_AS) do
-                if lname:match(pat) then isVehicle = true; break end
-            end
-            if isVehicle and wAS_isSeatFree(obj, myHum) then
-                local pusherBlocking = false
-                pcall(function()
-                    local ph = wAS_findPusher(obj)
-                    if ph then
-                        local pName = wAS_humToPlayerName(ph)
-                        if pName and wAS.excludedPlayers[pName] then
-                            pusherBlocking = true
-                            return
-                        end
-                        local pusherSeated = ph.SeatPart ~= nil
-                        if not pusherSeated then
-                            local stOk, st = pcall(function() return ph:GetState() end)
-                            pusherSeated = stOk and (st == Enum.HumanoidStateType.Seated)
-                        end
-                        pusherBlocking = pusherSeated
+    
+    -- Hanya loop melalui Player yang ada di game, bukan seluruh Workspace
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            -- Cek Tool yang ada di Character (sedang di-equip)
+            for _, obj in ipairs(plr.Character:GetChildren()) do
+                if obj:IsA("Tool") then
+                    local lname = obj.Name:lower()
+                    local isVehicle = false
+                    for _, pat in ipairs(VEHICLE_PATTERNS_AS) do
+                        if lname:match(pat) then isVehicle = true; break end
                     end
-                end)
-                if not pusherBlocking then
-                    local wbClosestDist = math.huge
-                    for _, p in ipairs(obj:GetDescendants()) do
-                        if p:IsA("BasePart") then
-                            local d = (root.Position - p.Position).Magnitude
-                            if d < wbClosestDist then
-                                wbClosestDist = d
+                    
+                    if isVehicle and wAS_isSeatFree(obj, myHum) and not wAS_isMyWB(obj) then
+                        local pusherBlocking = false
+                        -- Karena tool ada di character plr, berarti plr adalah pushernya
+                        if wAS.excludedPlayers[plr.Name] then
+                            pusherBlocking = true
+                        else
+                            local pHum = plr.Character:FindFirstChildOfClass("Humanoid")
+                            if pHum and pHum.SeatPart then
+                                pusherBlocking = true
                             end
                         end
-                    end
-                    if wbClosestDist < bestDist then
-                        bestDist = wbClosestDist
-                        best = obj
+                        
+                        if not pusherBlocking then
+                            local wbClosestDist = math.huge
+                            for _, p in ipairs(obj:GetDescendants()) do
+                                if p:IsA("BasePart") then
+                                    local d = (root.Position - p.Position).Magnitude
+                                    if d < wbClosestDist then
+                                        wbClosestDist = d
+                                    end
+                                end
+                            end
+                            if wbClosestDist < bestDist then
+                                bestDist = wbClosestDist
+                                best = obj
+                            end
+                        end
                     end
                 end
             end
@@ -923,19 +1048,13 @@ local function wAS_cleanup()
     wAS.sitTracked   = false
 end
 
--- ============================================================
--- [BARU] Hook DescendantAdded untuk deteksi equip/unequip WB
--- Scan langsung reset setiap ada perubahan Tool di workspace
--- ============================================================
 workspace.DescendantAdded:Connect(function(obj)
     if not wAS.enabled then return end
     if obj:IsA("Tool") then
         local n = obj.Name:lower()
         for _, pat in ipairs(VEHICLE_PATTERNS_AS) do
             if n:match(pat) then
-                -- Reset wbTick ke 20 agar scan jalan di Heartbeat berikutnya
                 wAS.wbTick = 20
-                -- Juga reset model yang tersimpan agar scan ulang dari awal
                 wAS.wbModel = nil
                 wAS.wbSeat  = nil
                 break
@@ -950,7 +1069,6 @@ workspace.DescendantRemoving:Connect(function(obj)
         local n = obj.Name:lower()
         for _, pat in ipairs(VEHICLE_PATTERNS_AS) do
             if n:match(pat) then
-                -- Jika WB yang kita track di-unequip/hilang, langsung reset
                 if wAS.wbModel == obj then
                     wAS_cleanup()
                 end
@@ -961,10 +1079,6 @@ workspace.DescendantRemoving:Connect(function(obj)
     end
 end)
 
--- ============================================================
--- [BARU] Loop Heartbeat — scan SETIAP tick (bukan tiap 20)
--- + percobaan duduk dilakukan via task.spawn loop terpisah
--- ============================================================
 local wAS_sitThread = nil
 
 local function wAS_startSitLoop()
@@ -978,35 +1092,43 @@ local function wAS_startSitLoop()
             local hum  = char and char:FindFirstChildOfClass("Humanoid")
             local seat = wAS.wbSeat
 
-            if hum and seat and seat.Parent then
-                pcall(function()
-                    if hum.SeatPart == seat then
-                        hum.Sit = true
-                        -- Auto Turun logic
-                        if wAS.autoTurun then
-                            if not wAS.sitTracked then
-                                wAS.sitStartTick = tick()
-                                wAS.sitTracked   = true
-                            elseif tick() - wAS.sitStartTick >= wAS.turunDelay then
-                                hum.Sit = false
-                                pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
-                                wAS_cleanup()
+            if hum then
+                if seat and seat.Parent then
+                    pcall(function()
+                        if hum.SeatPart == seat then
+                            hum.Sit = true
+                            if wAS.autoTurun then
+                                if not wAS.sitTracked then
+                                    wAS.sitStartTick = tick()
+                                    wAS.sitTracked   = true
+                                elseif tick() - wAS.sitStartTick >= wAS.turunDelay then
+                                    hum.Sit = false
+                                    pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+                                    wAS_cleanup()
+                                end
                             end
+                        else
+                            wAS.sitTracked = false
+                            seat:Sit(hum) -- PERINTAH SIT INSTAN
                         end
-                    else
-                        -- Belum duduk → paksa duduk
-                        wAS.sitTracked = false
-                        seat:Sit(hum)
+                    end)
+                else
+                    if hum.Sit then
+                        pcall(function()
+                            hum.Sit = false
+                            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+                        end)
                     end
-                end)
+                    wAS.sitTracked = false
+                end
             end
 
-            -- [ULTRA FAST] Tidak ada wait → jalan secepat scheduler Roblox bisa
             task.wait()
         end
     end)
 end
 
+local wAS_scanTick = 0
 RunService.Heartbeat:Connect(function()
     if not wAS.enabled then return end
     local char = LocalPlayer.Character
@@ -1014,14 +1136,18 @@ RunService.Heartbeat:Connect(function()
     local hum  = char and char:FindFirstChildOfClass("Humanoid")
     if not char or not root or not hum then return end
 
-    -- [BARU] Scan SETIAP Heartbeat (bukan tiap 20 tick)
-    if wAS.wbModel and not wAS.wbModel.Parent then wAS_cleanup() end
-    local found = wAS_findNearestWB(root, wAS.maxDist)
-    if found and found ~= wAS.wbModel then
-        wAS.wbModel = found
-        wAS.wbSeat  = wAS_getSeat(found)
-    elseif not found then
-        wAS_cleanup()
+    wAS_scanTick = wAS_scanTick + 1
+    -- 3 Frame = ~0.05 Detik
+    if wAS_scanTick >= 3 then
+        wAS_scanTick = 0
+        if wAS.wbModel and not wAS.wbModel.Parent then wAS_cleanup() end
+        local found = wAS_findNearestWB(root, wAS.maxDist)
+        if found and found ~= wAS.wbModel then
+            wAS.wbModel = found
+            wAS.wbSeat  = wAS_getSeat(found)
+        elseif not found then
+            wAS_cleanup()
+        end
     end
 end)
 
@@ -1032,6 +1158,11 @@ LocalPlayer.CharacterAdded:Connect(function()
     wAS.sitStartTick = 0
     wAS.sitTracked   = false
     wAS.lastWB       = nil
+
+    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if hum and wAS.enabled then
+        applyAntiRagdoll(hum)
+    end
 
     if wAS.enabled then
         task.wait(0.5)
@@ -1050,8 +1181,11 @@ end)
 MakeToggle("Auto Sit", false, function(state)
     wAS.enabled = state
     if state then
-        wAS.lastWB = nil
         local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        applyAntiRagdoll(hum) -- Apply Anti-Ragdoll saat dinyalakan
+
+        wAS.lastWB = nil
         local root = char and char:FindFirstChild("HumanoidRootPart")
         if root then
             local found = wAS_findNearestWB(root, wAS.maxDist)
@@ -1077,9 +1211,6 @@ MakeToggle("Auto Turun", false, function(state)
     wAS.lastWB       = nil
 end)
 
--- ============================================================
--- PINDAH: Tombol !re ke bawah Auto Turun
--- ============================================================
 MakeButton("Kirim !re (Respawn)", function()
     local char = LocalPlayer.Character
     local humanoid = char and char:FindFirstChildOfClass("Humanoid")
@@ -1091,10 +1222,9 @@ MakeButton("Kirim !re (Respawn)", function()
     end)
     Notify("Chat", "Sent !re")
 end)
--- ============================================================
 
 -- ============================================================
--- CHANGED: Exclude Player (Input Teks)
+-- Exclude Player
 -- ============================================================
 local exclLabel = Instance.new("TextLabel")
 exclLabel.Size = UDim2.new(1, 0, 0, 12)
@@ -1223,7 +1353,7 @@ end)
 refreshExclList()
 
 -- ============================================================
--- Character Fresh (Reset Fisik Terus-Menerus)
+-- Character Fresh
 -- ============================================================
 MakeSection("Character Fresh")
 
@@ -1265,12 +1395,10 @@ LocalPlayer.CharacterAdded:Connect(function()
         charFresh_reset()
     end
 end)
--- ============================================================
 
 -- ============================================================
--- ADDED: Wheelbarrow Owner Detector
+-- Wheelbarrow Owner Detector
 -- ============================================================
-
 MakeSection("Wheelbarrow Detector")
 
 local wDetect_enabled   = false
@@ -1389,8 +1517,10 @@ MakeToggle("Detect Wheelbarrow Owner", false, function(state)
         table.clear(wDetect_highlights)
     end
 end)
--- ============================================================
 
+-- ============================================================
+-- Wheelbarrow Fly
+-- ============================================================
 MakeSection("Wheelbarrow Fly")
 
 local wFly_speed   = 60
@@ -1755,7 +1885,7 @@ LocalPlayer.CharacterAdded:Connect(function(newChar)
 end)
 
 -- ============================================================
--- CHANGED: Movement (Standard WalkSpeed)
+-- Movement
 -- ============================================================
 MakeSection("Movement")
 
@@ -1783,7 +1913,7 @@ LocalPlayer.CharacterAdded:Connect(function()
 end)
 
 -- ============================================================
--- UPDATED: Weight Control (Max 100.000)
+-- Weight Control
 -- ============================================================
 MakeSection("Weight Control")
 
@@ -1829,495 +1959,3 @@ LocalPlayer.CharacterAdded:Connect(function()
     task.wait(0.5)
     applyWeight()
 end)
-
--- ============================================================
--- ADDED: Extra Services for new features
--- ============================================================
-local VirtualInputManager = game:GetService("VirtualInputManager")
-
--- ============================================================
--- ADDED: Stone & Spam
--- ============================================================
-MakeSection("Stone & Spam")
-
-local STONE_CFRAME        = CFrame.new(311.80, 60.66, -1048.49)
-local SPAM_isBusy         = false
-local SPAM_isSpamming     = false
-local SPAM_spamConn       = nil
-local SPAM_promptSet      = {}
-
-local function SPAM_fixPrompt(obj)
-    if obj:IsA("ProximityPrompt") then
-        obj.HoldDuration = 0
-        SPAM_promptSet[obj] = true
-        obj.Destroying:Connect(function() SPAM_promptSet[obj] = nil end)
-    end
-end
-
-for _, obj in ipairs(workspace:GetDescendants()) do SPAM_fixPrompt(obj) end
-workspace.DescendantAdded:Connect(SPAM_fixPrompt)
-
-local function SPAM_promptPosition(prompt)
-    local p = prompt.Parent
-    if not p then return nil end
-    if p:IsA("BasePart") then return p.Position end
-    if p:IsA("Attachment") then return p.WorldPosition end
-    if p:IsA("Model") then return p:GetPivot().Position end
-    return nil
-end
-
-local function SPAM_takeStone(callback)
-    if SPAM_isBusy then
-        if callback then callback(false, "busy") end
-        return
-    end
-    local char = LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then
-        if callback then callback(false, "no-hrp") end
-        return
-    end
-    SPAM_isBusy = true
-    local originalCFrame = hrp.CFrame
-    pcall(function() hrp.CFrame = STONE_CFRAME end)
-    task.wait(0.5)
-    local found = false
-    pcall(function()
-        local best, bestDist = nil, math.huge
-        for obj in pairs(SPAM_promptSet) do
-            if obj.Parent then
-                local text = (obj.ActionText .. " " .. obj.ObjectText):lower()
-                if text:find("batu") or text:find("bawa") or text:find("ambil") then
-                    local pos = SPAM_promptPosition(obj)
-                    local d   = pos and (pos - hrp.Position).Magnitude or math.huge
-                    if d < bestDist then best, bestDist = obj, d end
-                end
-            end
-        end
-        if best then fireproximityprompt(best); found = true end
-        task.wait(0.1)
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(true,  Enum.KeyCode.E, false, game)
-            task.wait(0.05)
-            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-        end)
-        task.wait(0.3)
-    end)
-    pcall(function() hrp.CFrame = originalCFrame end)
-    SPAM_isBusy = false
-    if callback then callback(true, found) end
-end
-
-local function SPAM_findTool(char, backpack)
-    if char then
-        for _, obj in ipairs(char:GetChildren()) do
-            if obj:IsA("Tool") then return obj end
-        end
-    end
-    if backpack then
-        for _, obj in ipairs(backpack:GetChildren()) do
-            if obj:IsA("Tool") then return obj end
-        end
-    end
-    return nil
-end
-
-local function SPAM_startSpam()
-    if SPAM_spamConn then SPAM_spamConn:Disconnect() end
-    SPAM_isSpamming = true
-    SPAM_spamConn = RunService.Heartbeat:Connect(function()
-        if SPAM_isBusy then return end
-        local char     = LocalPlayer.Character
-        local hum      = char and char:FindFirstChildOfClass("Humanoid")
-        local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
-        if not hum or hum.Health <= 0 then return end
-        local tool = SPAM_findTool(char, backpack)
-        if not tool then return end
-        if tool.Parent == char then
-            pcall(function() hum:UnequipTools() end)
-        else
-            pcall(function() hum:EquipTool(tool) end)
-        end
-    end)
-end
-
-local function SPAM_stopSpam()
-    SPAM_isSpamming = false
-    if SPAM_spamConn then SPAM_spamConn:Disconnect(); SPAM_spamConn = nil end
-    local char = LocalPlayer.Character
-    local hum  = char and char:FindFirstChildOfClass("Humanoid")
-    if hum then pcall(function() hum:UnequipTools() end) end
-end
-
-MakeButton("📍 Ambil Batu (TP + E)", function()
-    if SPAM_isBusy then
-        Notify("Stone", "Masih sibuk...")
-        return
-    end
-    Notify("Stone", "Teleport & ambil batu...")
-    SPAM_takeStone(function(ok, found)
-        if not ok then
-            Notify("Stone", "Gagal — HRP tidak ada")
-        else
-            Notify("Stone", found and "Batu diambil!" or "Tombol E ditekan")
-        end
-    end)
-end)
-
-MakeToggle("Spam Tool", false, function(state)
-    if state then
-        SPAM_startSpam()
-    else
-        SPAM_stopSpam()
-    end
-end)
-
--- ============================================================
--- ADDED: Anti Fling
--- ============================================================
-local AF_PLAYER_RADIUS = 80
-local AF_PART_RADIUS   = 30
-local AF_PART_VEL      = 70
-local AF_PART_ANG      = 40
-local AF_VEL_EXTRA     = 120
-local AF_UP_LIMIT      = 150
-local AF_ANG_LIMIT     = 50
-
-local AF_enabled    = false
-local AF_conns      = {}
-local AF_charConns  = setmetatable({}, { __mode = "k" })
-local AF_charParts  = setmetatable({}, { __mode = "k" })
-local AF_isCharPart = setmetatable({}, { __mode = "k" })
-local AF_flipped    = setmetatable({}, { __mode = "k" })
-local AF_softParts  = setmetatable({}, { __mode = "k" })
-
-local AF_overlap = OverlapParams.new()
-AF_overlap.FilterType        = Enum.RaycastFilterType.Exclude
-AF_overlap.MaxParts          = 60
-AF_overlap.RespectCanCollide = false
-local AF_overlapChar = nil
-local AF_safeChar, AF_lastSafe, AF_badStreak = nil, nil, 0
-
-local function AF_trackChar(char)
-    local list = {}
-    for _, d in ipairs(char:GetDescendants()) do
-        if d:IsA("BasePart") then list[#list+1] = d; AF_isCharPart[d] = true end
-    end
-    AF_charParts[char] = list
-    AF_charConns[char] = char.DescendantAdded:Connect(function(d)
-        if d:IsA("BasePart") then list[#list+1] = d; AF_isCharPart[d] = true end
-    end)
-end
-
-local function AF_untrackChar(char)
-    AF_charParts[char] = nil
-    local c = AF_charConns[char]
-    if c then c:Disconnect() end
-    AF_charConns[char] = nil
-end
-
-local function AF_trackPlayer(plr)
-    if plr == LocalPlayer then return end
-    if plr.Character then AF_trackChar(plr.Character) end
-    table.insert(AF_conns, plr.CharacterAdded:Connect(AF_trackChar))
-    table.insert(AF_conns, plr.CharacterRemoving:Connect(AF_untrackChar))
-end
-
-local function AF_applyStates(on)
-    local char = LocalPlayer.Character
-    local hum  = char and char:FindFirstChildOfClass("Humanoid")
-    if hum then
-        pcall(function()
-            hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, not on)
-            hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll,     not on)
-        end)
-    end
-end
-
-local function AF_stepped()
-    local char = LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    local myPos = hrp.Position
-
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer then
-            local c    = plr.Character
-            local list = c and AF_charParts[c]
-            local root = c and c:FindFirstChild("HumanoidRootPart")
-            if list and root and (root.Position - myPos).Magnitude < AF_PLAYER_RADIUS then
-                for i = 1, #list do
-                    local p = list[i]
-                    if p.CanCollide then p.CanCollide = false; AF_flipped[p] = true end
-                end
-            end
-        end
-    end
-
-    if char ~= AF_overlapChar then
-        AF_overlap.FilterDescendantsInstances = { char }
-        AF_overlapChar = char
-    end
-    local myRoot = hrp.AssemblyRootPart
-    local now    = os.clock()
-    local parts  = workspace:GetPartBoundsInRadius(myPos, AF_PART_RADIUS, AF_overlap)
-    for i = 1, #parts do
-        local p = parts[i]
-        if not p.Anchored and not AF_isCharPart[p] and p.AssemblyRootPart ~= myRoot then
-            if p.AssemblyLinearVelocity.Magnitude > AF_PART_VEL
-               or p.AssemblyAngularVelocity.Magnitude > AF_PART_ANG then
-                if p.CanCollide then p.CanCollide = false; AF_softParts[p] = now
-                elseif AF_softParts[p] then AF_softParts[p] = now end
-            end
-        end
-    end
-    for p, t in pairs(AF_softParts) do
-        if now - t > 0.4 then
-            if p.Parent then p.CanCollide = true end
-            AF_softParts[p] = nil
-        end
-    end
-end
-
-local function AF_heartbeat()
-    local char = LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-    local hum  = char and char:FindFirstChildOfClass("Humanoid")
-    if not (hrp and hum) or hum.Health <= 0 then return end
-    if char ~= AF_safeChar then AF_safeChar = char; AF_lastSafe = nil; AF_badStreak = 0 end
-    if hum.SeatPart then AF_lastSafe = nil; return end
-
-    local lv    = hrp.AssemblyLinearVelocity
-    local av    = hrp.AssemblyAngularVelocity
-    local horiz = math.sqrt(lv.X*lv.X + lv.Z*lv.Z)
-    local bad   = horiz > (hum.WalkSpeed + AF_VEL_EXTRA)
-               or lv.Y > AF_UP_LIMIT
-               or av.Magnitude > AF_ANG_LIMIT
-
-    if bad and AF_badStreak < 30 then
-        AF_badStreak += 1
-        hrp.AssemblyLinearVelocity  = Vector3.zero
-        hrp.AssemblyAngularVelocity = Vector3.zero
-        if AF_lastSafe then hrp.CFrame = AF_lastSafe end
-    else
-        if not bad then AF_badStreak = 0 end
-        AF_lastSafe = hrp.CFrame
-    end
-end
-
-local function AF_set(on)
-    if on == AF_enabled then return end
-    AF_enabled = on
-    if on then
-        for _, plr in ipairs(Players:GetPlayers()) do AF_trackPlayer(plr) end
-        table.insert(AF_conns, Players.PlayerAdded:Connect(AF_trackPlayer))
-        table.insert(AF_conns, RunService.Stepped:Connect(AF_stepped))
-        table.insert(AF_conns, RunService.Heartbeat:Connect(AF_heartbeat))
-        AF_applyStates(true)
-    else
-        for _, c in ipairs(AF_conns) do c:Disconnect() end
-        AF_conns = {}
-        for ch in pairs(AF_charConns) do AF_untrackChar(ch) end
-        for p in pairs(AF_softParts) do if p.Parent then p.CanCollide = true end end
-        for p in pairs(AF_flipped) do if p.Parent then p.CanCollide = true end end
-        table.clear(AF_softParts); table.clear(AF_flipped); table.clear(AF_isCharPart)
-        AF_safeChar, AF_lastSafe, AF_badStreak, AF_overlapChar = nil, nil, 0, nil
-        AF_applyStates(false)
-    end
-end
-
-MakeToggle("Anti Fling", false, function(state)
-    AF_set(state)
-end)
-
-LocalPlayer.CharacterAdded:Connect(function(char)
-    local hum = char:WaitForChild("Humanoid", 10)
-    if hum and AF_enabled then AF_applyStates(true) end
-end)
-
--- ============================================================
--- ADDED: Piano Spam
--- ============================================================
-MakeSection("Piano Spam")
-
-local PIANO_EVENT_NAME    = "GlobalPianoConnector"
-local PIANO_NOTE_START    = 1
-local PIANO_NOTE_END      = 61
-local PIANO_PER_KEY_RATE  = 610
-local PIANO_NUM_KEYS      = PIANO_NOTE_END - PIANO_NOTE_START + 1
-local PIANO_TOTAL_RATE    = PIANO_NUM_KEYS * PIANO_PER_KEY_RATE
-
-local PIANO_CFRAME_1 = CFrame.new(363.90, 81.70, -1218.41)
-local PIANO_CFRAME_2 = CFrame.new(80.75, 69.53, -763.07)
-
-local PIANO_enabled   = false
-local PIANO_fireCount = 0
-local PIANO_thread    = nil
-
-local function PIANO_getEvent()
-    local ev = workspace:FindFirstChild(PIANO_EVENT_NAME)
-    if ev and ev:IsA("RemoteEvent") then return ev end
-    return nil
-end
-
-local function PIANO_startSpam()
-    if PIANO_thread then
-        pcall(function() task.cancel(PIANO_thread) end)
-        PIANO_thread = nil
-    end
-    PIANO_thread = task.spawn(function()
-        local clock      = os.clock
-        local startT     = clock()
-        local baseCount  = PIANO_fireCount
-        local n          = PIANO_NUM_KEYS
-        local startNote  = PIANO_NOTE_START
-        local totalRate  = PIANO_TOTAL_RATE
-        local pcall_l    = pcall
-
-        while PIANO_enabled do
-            local ev = PIANO_getEvent()
-            if not ev then
-                PIANO_enabled = false
-                Notify("Piano", "Remote hilang")
-                if pianoToggle then pianoToggle:Set(false, true) end
-                break
-            end
-
-            local fire  = ev.FireServer
-            local obj   = ev
-            local elapsed      = clock() - startT
-            local targetTotal  = math.floor(elapsed * totalRate)
-            local alreadyFired = PIANO_fireCount - baseCount
-            local needed       = targetTotal - alreadyFired
-
-            if needed > 0 then
-                local offset = alreadyFired % n
-                local ok = pcall_l(function()
-                    local idx = offset
-                    for _ = 1, needed do
-                        fire(obj, "play", startNote + (idx % n))
-                        idx += 1
-                    end
-                end)
-                if ok then
-                    PIANO_fireCount += needed
-                else
-                    local idx = offset
-                    for _ = 1, needed do
-                        if pcall_l(fire, obj, "play", startNote + (idx % n)) then
-                            PIANO_fireCount += 1
-                        end
-                        idx += 1
-                    end
-                end
-            end
-
-            task.wait()
-        end
-    end)
-end
-
-local pianoToggle
-pianoToggle = MakeToggle(
-    string.format("Piano Spam (%d×%d/s)", PIANO_NUM_KEYS, PIANO_PER_KEY_RATE),
-    false,
-    function(state)
-        if state then
-            local ev = PIANO_getEvent()
-            if not ev then
-                Notify("Piano", PIANO_EVENT_NAME .. " tidak ditemukan")
-                if pianoToggle then pianoToggle:Set(false, true) end
-                return
-            end
-            PIANO_enabled = true
-            PIANO_startSpam()
-        else
-            PIANO_enabled = false
-            if PIANO_thread then
-                pcall(function() task.cancel(PIANO_thread) end)
-                PIANO_thread = nil
-            end
-        end
-    end
-)
-
-MakeButton("📌 TP ke Piano 1", function()
-    local char = LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-    if hrp then hrp.CFrame = PIANO_CFRAME_1 end
-end)
-
-MakeButton("📌 TP ke Piano 2", function()
-    local char = LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-    if hrp then hrp.CFrame = PIANO_CFRAME_2 end
-end)
-
--- ============================================================
--- ADDED: Blokir Remote Event (SUPER CEPAT)
--- ============================================================
-local remoteBlockEnabled = false
-local targetBlockRemote = nil
-local activeWrappers = {}
-
-MakeToggle("Blokir Remote Play (Anti-Lag)", false, function(state)
-    remoteBlockEnabled = state
-    targetBlockRemote = workspace:FindFirstChild("GlobalPianoConnector")
-    
-    if state then
-        if targetBlockRemote then
-            pcall(function()
-                for _, conn in pairs(getconnections(targetBlockRemote.OnClientEvent)) do
-                    if not activeWrappers[conn] then
-                        local oldFunc = conn.Function
-                        if oldFunc then
-                            conn:Disconnect()
-                            local newConn = targetBlockRemote.OnClientEvent:Connect(function(action, ...)
-                                if remoteBlockEnabled and action == "play" then return end
-                                return oldFunc(action, ...)
-                            end)
-                            activeWrappers[newConn] = true
-                        end
-                    end
-                end
-            end)
-            Notify("Piano", "Remote 'Play' ditolak secepat mungkin.")
-        else
-            Notify("Piano", "Remote tidak ditemukan.")
-        end
-    else
-        Notify("Piano", "Blokir Remote dimatikan.")
-    end
-end)
-
-task.spawn(function()
-    while true do
-        RunService.Stepped:Wait()
-        if remoteBlockEnabled then
-            if not targetBlockRemote or not targetBlockRemote.Parent then
-                targetBlockRemote = workspace:FindFirstChild("GlobalPianoConnector")
-                table.clear(activeWrappers)
-            end
-            if targetBlockRemote then
-                pcall(function()
-                    for _, conn in pairs(getconnections(targetBlockRemote.OnClientEvent)) do
-                        if not activeWrappers[conn] then
-                            local oldFunc = conn.Function
-                            if oldFunc then
-                                conn:Disconnect()
-                                local newConn = targetBlockRemote.OnClientEvent:Connect(function(action, ...)
-                                    if remoteBlockEnabled and action == "play" then return end
-                                    return oldFunc(action, ...)
-                                end)
-                                activeWrappers[newConn] = true
-                            end
-                        end
-                    end
-                end)
-            end
-        else
-            table.clear(activeWrappers)
-        end
-    end
-end)
--- ============================================================
