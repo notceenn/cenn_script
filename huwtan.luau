@@ -905,7 +905,7 @@ LocalPlayer.CharacterAdded:Connect(function(char)
 end)
 
 -- ============================================================
--- Auto Sit (OPTIMIZED - ANTI DROP FPS)
+-- Auto Sit (FIXED - TAMBAHAN DETEKSI SEATED KE WHEELBARROW)
 -- ============================================================
 MakeSection("Auto Sit")
 
@@ -927,7 +927,6 @@ local VEHICLE_PATTERNS_AS = {
     "wheel.*barrow", "^carriage$", "carriage", "gerobak", "^cart$", "vehicle",
 }
 
--- [OPTIMASI] Set Anti-Ragdoll cukup sekali di awal
 local function applyAntiRagdoll(hum)
     if hum then
         pcall(function()
@@ -971,7 +970,7 @@ local function wAS_isMyWB(wbModel)
     return false
 end
 
--- [OPTIMASI BESAR] Ubah pencarian gerobak dari seluruh map, jadi hanya ngecek Player lain
+-- [OPTIMASI BESAR + DETEKSI SEATED]
 local function wAS_findNearestWB(root, maxDist)
     local char  = LocalPlayer.Character
     local myHum = char and char:FindFirstChildOfClass("Humanoid")
@@ -982,7 +981,6 @@ local function wAS_findNearestWB(root, maxDist)
     
     local best, bestDist = nil, maxDist
     
-    -- Hanya loop melalui Player yang ada di game, bukan seluruh Workspace
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer and plr.Character then
             -- Cek Tool yang ada di Character (sedang di-equip)
@@ -996,13 +994,34 @@ local function wAS_findNearestWB(root, maxDist)
                     
                     if isVehicle and wAS_isSeatFree(obj, myHum) and not wAS_isMyWB(obj) then
                         local pusherBlocking = false
-                        -- Karena tool ada di character plr, berarti plr adalah pushernya
                         if wAS.excludedPlayers[plr.Name] then
                             pusherBlocking = true
                         else
                             local pHum = plr.Character:FindFirstChildOfClass("Humanoid")
                             if pHum and pHum.SeatPart then
-                                pusherBlocking = true
+                                -- Cek apakah korban duduk di Wheelbarrow atau di Kursi Biasa
+                                local seatPart = pHum.SeatPart
+                                local seatedTool = seatPart:FindFirstAncestorOfClass("Tool")
+                                local seatedModel = seatPart:FindFirstAncestorOfClass("Model")
+                                
+                                local isSeatedInWB = false
+                                local function checkName(name)
+                                    if not name then return false end
+                                    name = name:lower()
+                                    for _, pat in ipairs(VEHICLE_PATTERNS_AS) do
+                                        if name:match(pat) then return true end
+                                    end
+                                    return false
+                                end
+                                
+                                if (seatedTool and checkName(seatedTool.Name)) or (seatedModel and checkName(seatedModel.Name)) then
+                                    isSeatedInWB = true
+                                end
+                                
+                                -- Jika dia duduk di kursi/bangku biasa (bukan wheelbarrow), blokir!
+                                if not isSeatedInWB then
+                                    pusherBlocking = true
+                                end
                             end
                         end
                         
@@ -1183,7 +1202,7 @@ MakeToggle("Auto Sit", false, function(state)
     if state then
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        applyAntiRagdoll(hum) -- Apply Anti-Ragdoll saat dinyalakan
+        applyAntiRagdoll(hum)
 
         wAS.lastWB = nil
         local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1951,7 +1970,7 @@ MakeSlider("Density (Berat)", 0.01, 100000, 1000, 10, function(v)
 end)
 
 MakeToggle("Aktifkan Berat Custom", false, function(state)
-    weightEnabled = state
+        weightEnabled = state
     applyWeight()
 end)
 
