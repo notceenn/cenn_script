@@ -607,7 +607,7 @@ MakeButton("Run Server (WM_Req)", function()
 end)
 
 -- ============================================================
--- MODIFIED: Brutal (Angka Gacor: 100 Juta & 500 Ribu)
+-- Brutal (Instan + Cache Gerobak 5 Detik)
 -- ============================================================
 MakeSection("Brutal")
 
@@ -698,7 +698,129 @@ MakeToggle("Brutal (Kirim ke Void)", false, function(state)
 end)
 
 -- ============================================================
--- WalkFling (Dikembalikan ke 1e36)
+-- Wheelbarrow Owner Detector (Dipindah ke bawah Brutal)
+-- ============================================================
+MakeSection("Wheelbarrow Detector")
+
+local wDetect_enabled   = false
+local wDetect_highlights = {}
+local wDetect_conn      = nil
+local wDetect_lastCheck = 0
+
+local function wDetect_hasWheelbarrow(plr)
+    local backpack = plr:FindFirstChildOfClass("Backpack")
+    if backpack then
+        for _, tool in ipairs(backpack:GetChildren()) do
+            if tool:IsA("Tool") then
+                local n = tool.Name:lower()
+                if n:find("wheelbarrow") or n:find("wheel") or n:find("barrow") or n:find("gerobak") then
+                    return true
+                end
+            end
+        end
+    end
+    local char = plr.Character
+    if char then
+        for _, tool in ipairs(char:GetChildren()) do
+            if tool:IsA("Tool") then
+                local n = tool.Name:lower()
+                if n:find("wheelbarrow") or n:find("wheel") or n:find("barrow") or n:find("gerobak") then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function wDetect_update()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local char = plr.Character
+            if char then
+                local hasWB = wDetect_hasWheelbarrow(plr)
+                local hl = wDetect_highlights[plr]
+
+                if hasWB then
+                    if not hl or not hl.Parent then
+                        if hl then pcall(function() hl:Destroy() end) end
+                        hl = Instance.new("Highlight")
+                        hl.Name = "WheelbarrowHighlight"
+                        hl.FillColor = Color3.fromRGB(255, 255, 0)
+                        hl.OutlineColor = Color3.fromRGB(255, 255, 0)
+                        hl.FillTransparency = 0.6
+                        hl.OutlineTransparency = 0.3
+                        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                        hl.Adornee = char
+                        hl.Parent = char
+                        wDetect_highlights[plr] = hl
+                    else
+                        hl.Adornee = char
+                    end
+                else
+                    if hl then
+                        hl:Destroy()
+                        wDetect_highlights[plr] = nil
+                    end
+                end
+            else
+                if wDetect_highlights[plr] then
+                    wDetect_highlights[plr]:Destroy()
+                    wDetect_highlights[plr] = nil
+                end
+            end
+        end
+    end
+end
+
+local function wDetect_hookPlayer(plr)
+    if plr == LocalPlayer then return end
+    plr.CharacterAdded:Connect(function()
+        task.wait(0.5)
+        if wDetect_enabled then wDetect_update() end
+    end)
+    plr.CharacterRemoving:Connect(function()
+        if wDetect_highlights[plr] then
+            wDetect_highlights[plr]:Destroy()
+            wDetect_highlights[plr] = nil
+        end
+    end)
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do wDetect_hookPlayer(plr) end
+Players.PlayerAdded:Connect(wDetect_hookPlayer)
+Players.PlayerRemoving:Connect(function(plr)
+    if wDetect_highlights[plr] then
+        wDetect_highlights[plr]:Destroy()
+        wDetect_highlights[plr] = nil
+    end
+end)
+
+MakeToggle("Detect Wheelbarrow Owner", false, function(state)
+    wDetect_enabled = state
+    if state then
+        wDetect_update()
+        wDetect_conn = RunService.Heartbeat:Connect(function()
+            if not wDetect_enabled then return end
+            if tick() - wDetect_lastCheck > 0.1 then
+                wDetect_lastCheck = tick()
+                wDetect_update()
+            end
+        end)
+    else
+        if wDetect_conn then
+            wDetect_conn:Disconnect()
+            wDetect_conn = nil
+        end
+        for plr, hl in pairs(wDetect_highlights) do
+            if hl then hl:Destroy() end
+        end
+        table.clear(wDetect_highlights)
+    end
+end)
+
+-- ============================================================
+-- WalkFling
 -- ============================================================
 MakeSection("WalkFling")
 
@@ -719,7 +841,6 @@ local function _wfLoop()
         end
 
         local vel = root.AssemblyLinearVelocity
-        -- DIKEMBALIKAN KE 1e36 (Batas aman maksimal Roblox)
         root.AssemblyLinearVelocity = vel * 1e36 + Vector3.new(0, 1e36, 0)
 
         RunService.RenderStepped:Wait()
@@ -906,7 +1027,7 @@ LocalPlayer.CharacterAdded:Connect(function(char)
 end)
 
 -- ============================================================
--- Auto Sit (Anti-Lag & Deteksi Seated)
+-- Auto Sit (Anti-Lag & Deteksi Seated) - 0 DETIK
 -- ============================================================
 MakeSection("Auto Sit")
 
@@ -918,7 +1039,7 @@ local wAS = {
     wbTick          = 0,
     maxDist         = 3000,
     autoTurun       = false,
-    turunDelay      = 0.01,
+    turunDelay      = 0, -- DIUBAH JADI 0 DETIK
     sitStartTick    = 0,
     sitTracked      = false,
     lastWB          = nil
@@ -1153,7 +1274,8 @@ RunService.Heartbeat:Connect(function()
     if not char or not root or not hum then return end
 
     wAS_scanTick = wAS_scanTick + 1
-    if wAS_scanTick >= 3 then
+    -- DIUBAH JADI 1 FRAME (SEINSTAN MUNGKIN)
+    if wAS_scanTick >= 1 then
         wAS_scanTick = 0
         if wAS.wbModel and not wAS.wbModel.Parent then wAS_cleanup() end
         local found = wAS_findNearestWB(root, wAS.maxDist)
@@ -1226,7 +1348,7 @@ MakeToggle("Auto Turun", false, function(state)
     wAS.lastWB       = nil
 end)
 
-MakeButton("Kirim !re (Respawn)", function()
+MakeButton("Kirim !re (Respawn Manual)", function()
     local char = LocalPlayer.Character
     local humanoid = char and char:FindFirstChildOfClass("Humanoid")
     pcall(function()
@@ -1408,128 +1530,6 @@ LocalPlayer.CharacterAdded:Connect(function()
     if charFresh_enabled then
         task.wait(0.1)
         charFresh_reset()
-    end
-end)
-
--- ============================================================
--- Wheelbarrow Owner Detector
--- ============================================================
-MakeSection("Wheelbarrow Detector")
-
-local wDetect_enabled   = false
-local wDetect_highlights = {}
-local wDetect_conn      = nil
-local wDetect_lastCheck = 0
-
-local function wDetect_hasWheelbarrow(plr)
-    local backpack = plr:FindFirstChildOfClass("Backpack")
-    if backpack then
-        for _, tool in ipairs(backpack:GetChildren()) do
-            if tool:IsA("Tool") then
-                local n = tool.Name:lower()
-                if n:find("wheelbarrow") or n:find("wheel") or n:find("barrow") or n:find("gerobak") then
-                    return true
-                end
-            end
-        end
-    end
-    local char = plr.Character
-    if char then
-        for _, tool in ipairs(char:GetChildren()) do
-            if tool:IsA("Tool") then
-                local n = tool.Name:lower()
-                if n:find("wheelbarrow") or n:find("wheel") or n:find("barrow") or n:find("gerobak") then
-                    return true
-                end
-            end
-        end
-    end
-    return false
-end
-
-local function wDetect_update()
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer then
-            local char = plr.Character
-            if char then
-                local hasWB = wDetect_hasWheelbarrow(plr)
-                local hl = wDetect_highlights[plr]
-
-                if hasWB then
-                    if not hl or not hl.Parent then
-                        if hl then pcall(function() hl:Destroy() end) end
-                        hl = Instance.new("Highlight")
-                        hl.Name = "WheelbarrowHighlight"
-                        hl.FillColor = Color3.fromRGB(255, 255, 0)
-                        hl.OutlineColor = Color3.fromRGB(255, 255, 0)
-                        hl.FillTransparency = 0.6
-                        hl.OutlineTransparency = 0.3
-                        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                        hl.Adornee = char
-                        hl.Parent = char
-                        wDetect_highlights[plr] = hl
-                    else
-                        hl.Adornee = char
-                    end
-                else
-                    if hl then
-                        hl:Destroy()
-                        wDetect_highlights[plr] = nil
-                    end
-                end
-            else
-                if wDetect_highlights[plr] then
-                    wDetect_highlights[plr]:Destroy()
-                    wDetect_highlights[plr] = nil
-                end
-            end
-        end
-    end
-end
-
-local function wDetect_hookPlayer(plr)
-    if plr == LocalPlayer then return end
-    plr.CharacterAdded:Connect(function()
-        task.wait(0.5)
-        if wDetect_enabled then wDetect_update() end
-    end)
-    plr.CharacterRemoving:Connect(function()
-        if wDetect_highlights[plr] then
-            wDetect_highlights[plr]:Destroy()
-            wDetect_highlights[plr] = nil
-        end
-    end)
-end
-
-for _, plr in ipairs(Players:GetPlayers()) do wDetect_hookPlayer(plr) end
-Players.PlayerAdded:Connect(wDetect_hookPlayer)
-Players.PlayerRemoving:Connect(function(plr)
-    if wDetect_highlights[plr] then
-        wDetect_highlights[plr]:Destroy()
-        wDetect_highlights[plr] = nil
-    end
-end)
-
-MakeToggle("Detect Wheelbarrow Owner", false, function(state)
-    wDetect_enabled = state
-    if state then
-        wDetect_update()
-        wDetect_conn = RunService.Heartbeat:Connect(function()
-            if not wDetect_enabled then return end
-            if tick() - wDetect_lastCheck > 0.1 then
-                wDetect_lastCheck = tick()
-                wDetect_update()
-            end
-        end)
-    else
-        if wDetect_conn then
-            wDetect_conn:Disconnect()
-            wDetect_conn = nil
-        end
-        for plr, hl in pairs(wDetect_highlights) do
-            if hl then hl:Destroy() end
-        end
-        table.clear(wDetect_highlights)
     end
 end)
 
