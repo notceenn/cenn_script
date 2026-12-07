@@ -607,7 +607,7 @@ MakeButton("Run Server (WM_Req)", function()
 end)
 
 -- ============================================================
--- MODIFIED: Brutal (Instan + Cache Gerobak 5 Detik)
+-- MODIFIED: Brutal (Angka Gacor: 100 Juta & 500 Ribu)
 -- ============================================================
 MakeSection("Brutal")
 
@@ -616,7 +616,7 @@ local wBrut_lastPax = nil
 local wBrut_cachedModel = nil 
 local wBrut_cacheTime = 0
 
-local TARGET_CFRAME = CFrame.new(5000000, 5000000, 5000000)
+local TARGET_CFRAME = CFrame.new(100000000, 100000000, 100000000)
 local TARGET_POS    = TARGET_CFRAME.Position
 
 local function wBrut_getPax()
@@ -658,7 +658,7 @@ local function wBrut_flingVictim(targetChar)
         
         local bv = Instance.new("BodyVelocity")
         bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
-        bv.Velocity = (TARGET_POS - root.Position).Unit * 100000 
+        bv.Velocity = (TARGET_POS - root.Position).Unit * 500000 
         bv.Parent = root
         
         task.delay(3, function()
@@ -698,7 +698,7 @@ MakeToggle("Brutal (Kirim ke Void)", false, function(state)
 end)
 
 -- ============================================================
--- WalkFling
+-- WalkFling (Dikembalikan ke 1e36)
 -- ============================================================
 MakeSection("WalkFling")
 
@@ -719,6 +719,7 @@ local function _wfLoop()
         end
 
         local vel = root.AssemblyLinearVelocity
+        -- DIKEMBALIKAN KE 1e36 (Batas aman maksimal Roblox)
         root.AssemblyLinearVelocity = vel * 1e36 + Vector3.new(0, 1e36, 0)
 
         RunService.RenderStepped:Wait()
@@ -905,7 +906,7 @@ LocalPlayer.CharacterAdded:Connect(function(char)
 end)
 
 -- ============================================================
--- Auto Sit (FIXED - TAMBAHAN DETEKSI SEATED KE WHEELBARROW)
+-- Auto Sit (Anti-Lag & Deteksi Seated)
 -- ============================================================
 MakeSection("Auto Sit")
 
@@ -970,7 +971,6 @@ local function wAS_isMyWB(wbModel)
     return false
 end
 
--- [OPTIMASI BESAR + DETEKSI SEATED]
 local function wAS_findNearestWB(root, maxDist)
     local char  = LocalPlayer.Character
     local myHum = char and char:FindFirstChildOfClass("Humanoid")
@@ -983,7 +983,6 @@ local function wAS_findNearestWB(root, maxDist)
     
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer and plr.Character then
-            -- Cek Tool yang ada di Character (sedang di-equip)
             for _, obj in ipairs(plr.Character:GetChildren()) do
                 if obj:IsA("Tool") then
                     local lname = obj.Name:lower()
@@ -999,7 +998,6 @@ local function wAS_findNearestWB(root, maxDist)
                         else
                             local pHum = plr.Character:FindFirstChildOfClass("Humanoid")
                             if pHum and pHum.SeatPart then
-                                -- Cek apakah korban duduk di Wheelbarrow atau di Kursi Biasa
                                 local seatPart = pHum.SeatPart
                                 local seatedTool = seatPart:FindFirstAncestorOfClass("Tool")
                                 local seatedModel = seatPart:FindFirstAncestorOfClass("Model")
@@ -1018,7 +1016,6 @@ local function wAS_findNearestWB(root, maxDist)
                                     isSeatedInWB = true
                                 end
                                 
-                                -- Jika dia duduk di kursi/bangku biasa (bukan wheelbarrow), blokir!
                                 if not isSeatedInWB then
                                     pusherBlocking = true
                                 end
@@ -1128,7 +1125,7 @@ local function wAS_startSitLoop()
                             end
                         else
                             wAS.sitTracked = false
-                            seat:Sit(hum) -- PERINTAH SIT INSTAN
+                            seat:Sit(hum)
                         end
                     end)
                 else
@@ -1156,7 +1153,6 @@ RunService.Heartbeat:Connect(function()
     if not char or not root or not hum then return end
 
     wAS_scanTick = wAS_scanTick + 1
-    -- 3 Frame = ~0.05 Detik
     if wAS_scanTick >= 3 then
         wAS_scanTick = 0
         if wAS.wbModel and not wAS.wbModel.Parent then wAS_cleanup() end
@@ -1970,7 +1966,7 @@ MakeSlider("Density (Berat)", 0.01, 100000, 1000, 10, function(v)
 end)
 
 MakeToggle("Aktifkan Berat Custom", false, function(state)
-        weightEnabled = state
+    weightEnabled = state
     applyWeight()
 end)
 
