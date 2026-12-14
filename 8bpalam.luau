@@ -1,33 +1,15 @@
 --[[
-    BILLIARD EXTENDED LINE v17  —  SIMULASI PERSIS GAME, ANTI-KEDIP, POWER LIVE
-
-    ✅ Prediksi memakai fisika game yang sama (port Physics.Simulate yang DIVALIDASI saat
-       startup terhadap Physics.Simulate asli; hasil identik). 2x lebih ringan, jadi dihitung
-       SETIAP frame, di frame yang sama dengan garis bawaan game -> tidak tertinggal.
-    ✅ POWER LIVE: dibaca dari label persen di bar TEMBAK. Saat kamu menarik/menahan power,
-       garis berubah mengikuti power sebenarnya (pantulan 2-3x jadi sesuai). Saat power 0,
-       dipakai power tembakan TERAKHIR kamu (auto-kalibrasi).
-    ✅ ANTI-KEDIP: garis lama tetap tampil sampai garis baru siap, urutan beam stabil, panjang
-       prediksi konstan, gambar ulang hanya saat hasil berubah, semua sinyal "sembunyi" diberi
-       toleransi, sumber posisi bola tidak berpindah-pindah.
-    ✅ Deteksi mode 8-BALL / 9-BALL dan grup KECIL (penuh 1-7) / BESAR (belang 9-15)
-    ✅ Warna bola pertama yang kena:  HIJAU = sah,  MERAH = pelanggaran
-
-    ⚙️ KONTROL
-       _G.SetAssumedPower(0.5)        -- power cadangan bila power live & tembakan terakhir belum ada
-       _G.LockPower(0.7) / (nil)      -- kunci power tetap / lepas (auto)
-       _G.SetSpin(0, 0)               -- x sisi, y (+follow / -draw)
-       _G.SetMode(8) / (9) / (nil)    -- paksa mode, nil = auto
-       _G.SetGroup("kecil"|"besar"|"bebas"|nil)  -- paksa grup, nil = auto
-       _G.LineRules()  -- hasil deteksi mode/grup + sumbernya
-       _G.LineGui()    -- teks GUI game (kirim ke saya kalau deteksi meleset)
-       _G.LineInfo()   -- status simulasi, power, sumber posisi bola
-       _G.StopLine()
+    BILLIARD EXTENDED LINE v18.3 — FIX PINDAH MEJA
+    ✅ Base: v18.1 (yang sudah anti-kedip)
+    ✅ Fix: ShowGuide terima myTurn=true dari view manapun → bisa pindah meja
+    ✅ Fix: reset source cache saat view berubah
+    ✅ Semua fitur v17/v18.1: FastSim, prediksi bounce, deteksi 8/9-ball, grup, pocket hijau/merah
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players           = game:GetService("Players")
 local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
 
 local BilliardConfig = require(ReplicatedStorage.MiniGames.Billiard.Config)
 local Physics        = require(ReplicatedStorage.MiniGames.Billiard.Physics)
@@ -42,20 +24,22 @@ local TableView = require(pScripts:WaitForChild("TableView"))
 task.wait(2)
 
 -- ══════════════════════════════════════════════════════
--- ⚙️  TUNABLE
+-- TUNABLE
 -- ══════════════════════════════════════════════════════
-local ASSUMED_POWER    = 0.5   -- power cadangan (0..1) bila power live & tembakan terakhir belum diketahui
-local SPIN_X, SPIN_Y   = 0, 0  -- spin (-1..1), tidak terbaca otomatis -> atur manual
-local LINE_SECONDS     = 8.0   -- batas panjang prediksi (detik gerak bola) — KONSTAN
-local RT_MIN_INTERVAL  = 0.016 -- simulasi paling cepat tiap frame
-local RT_CPU_SHARE     = 0.25  -- batas porsi CPU untuk simulasi (menentukan interval)
-local HIDE_GRACE       = 0.25  -- toleransi sebelum garis disembunyikan
-local DEBOUNCE         = 0.06  -- hanya dipakai jika tidak ada simulasi sinkron
-local DETECT_INTERVAL  = 0.5   -- seberapa sering deteksi mode/grup
-local SHOW_HUD         = true  -- label hasil deteksi di layar
-local MAX_RAIL_BOUNCES = 6
-local SLIDE_SAMPLES    = 4
--- ══════════════════════════════════════════════════════
+local ASSUMED_POWER       = 0.5
+local SPIN_X, SPIN_Y      = 0, 0
+local LINE_SECONDS        = 8.0
+local RT_MIN_INTERVAL     = 0.016
+local RT_CPU_SHARE        = 0.25
+local HIDE_GRACE          = 0.25
+local DEBOUNCE            = 0.06
+local DETECT_INTERVAL     = 0.5
+local SHOW_HUD            = true
+local MAX_RAIL_BOUNCES    = 6
+local SLIDE_SAMPLES       = 4
+local POCKET_COMMIT_DELAY = 0.10
+local BEAM_POS_TOLERANCE  = 0.10
+local CUE_CONSISTENCY_R   = 0.5
 
 local CFG       = BilliardConfig.Physics
 local RollDrag  = CFG.RollDrag
@@ -64,10 +48,8 @@ local Radius    = Physics.Radius
 local Pockets   = Physics.Pockets
 
 local origSimulate = Physics.Simulate
-assert(type(origSimulate) == "function", "[Line v17] Physics.Simulate tidak ditemukan")
+assert(type(origSimulate) == "function", "[Line v18.3] Physics.Simulate tidak ditemukan")
 
--- Simulasi realtime: SINKRON (tanpa Yield) dengan MaxTime dipendekkan sementara.
--- Sinkron = tidak ada script lain yang jalan di antara set & restore.
 local ORIG_MAXTIME = CFG.MaxTime
 local CAN_MUTATE   = pcall(function() CFG.MaxTime = ORIG_MAXTIME end)
 
@@ -82,9 +64,7 @@ local function runSync(map, dx, dy, horizon, power)
 end
 
 -- ══════════════════════════════════════════════════════
--- FAST SIM: port setia Physics.Simulate (algoritma & urutan operasi identik),
--- tapi hanya memproses bola yang BERGERAK + kuliing pasangan tabrakan.
--- Hasil divalidasi terhadap Physics.Simulate asli saat startup (self-check).
+-- FAST SIM (port fisika v17)
 -- ══════════════════════════════════════════════════════
 local FastSim = {}
 do
@@ -109,7 +89,6 @@ do
     local MINS, MAXS, SPINR = PH.MinSpeed, PH.MaxSpeed, PH.SpinRoll
     local NPK, NJAW = #Pk, #Jaws
 
-    -- state per bola (indeks 0..15)
     local alive, stopped = {}, {}
     local T0, X0, Y0, VX0, VY0, AX, AY, SX0, SY0, TEND = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
     local CX, CY, CVX, CVY, CSX, CSY = {}, {}, {}, {}, {}, {}
@@ -164,7 +143,6 @@ do
             if dt > 0 then
                 local tt = dt
                 if dt >= (TEND[i] - T0[i]) - 1e-9 then
-                    -- dekat/lewat waktu berhenti: hitung persis seperti aslinya
                     local tstop = log((sp + U146) / U146) / RD
                     if tstop <= dt then tt = tstop end
                 end
@@ -306,7 +284,6 @@ do
             curT = curT + STEP
             local t = curT
 
-            -- 1) maju ke waktu t: event slide->roll / berhenti, lalu sampling
             local nm = 0
             for j = 0, 15 do
                 if alive[j] and not stopped[j] then
@@ -333,7 +310,6 @@ do
 
             if nm == 0 then break end
 
-            -- 2) kantong / keluar meja
             for m = 1, nm do
                 local k = moving[m]
                 local x, y = CX[k], CY[k]
@@ -354,7 +330,6 @@ do
                 end
             end
 
-            -- 3) rail & jaw
             for m = 1, nm do
                 local i = moving[m]
                 if alive[i] and not stopped[i] then
@@ -404,7 +379,6 @@ do
                 end
             end
 
-            -- 4) tabrakan bola: hanya pasangan yang melibatkan bola bergerak
             nc = 0
             for m = 1, nm do
                 local a = moving[m]
@@ -438,8 +412,6 @@ do
             if nc > 0 then
                 local list = cand
                 if nc > 1 then
-                    -- urutan kandidat harus identik dengan Simulate asli: (p,q) menaik, lalu table.sort
-                    -- dengan pembanding yang sama (hasil seri deterministik untuk input yang sama)
                     list = {}
                     for i = 1, nc do list[i] = cand[i] end
                     table.sort(list, function(x, y)
@@ -491,7 +463,6 @@ do
             end
         end
 
-        -- bola yang masih bergerak saat batas waktu: dibekukan di posisi saat itu
         for i = 0, 15 do
             if alive[i] and not stopped[i] then
                 sample(i, curT)
@@ -504,7 +475,6 @@ do
             end
         end
 
-        -- pemisahan overlap akhir (sama dengan Simulate asli)
         for _ = 1, 4 do
             local changed = false
             for i13 = 0, 14 do
@@ -553,10 +523,7 @@ do
     end
 end
 
--- ══════════════════════════════════════════════════════
--- SELF-CHECK: simulasi cepat harus IDENTIK dengan Physics.Simulate asli.
--- Kalau tidak (mis. game di-update), otomatis pakai simulasi asli (lebih berat).
--- ══════════════════════════════════════════════════════
+-- Self-check
 local FAST_OK, FAST_WHY = false, "belum dicek"
 
 local function sameSim(a, b)
@@ -603,45 +570,35 @@ do
     local ok, a, b = pcall(selfCheck)
     if ok then FAST_OK, FAST_WHY = a, b else FAST_OK, FAST_WHY = false, tostring(a) end
     if FAST_OK then
-        print("[Line v17] simulasi cepat: OK (identik dengan Physics.Simulate asli)")
+        print("[Line v18.3] simulasi cepat: OK")
     else
-        warn("[Line v17] simulasi cepat TIDAK cocok (" .. tostring(FAST_WHY) .. ") -> memakai Physics.Simulate asli (lebih berat)")
+        warn("[Line v18.3] simulasi cepat TIDAK cocok (" .. tostring(FAST_WHY) .. ") -> memakai Physics.Simulate asli")
     end
 end
 
 local manualPower = nil
 local curPower, curPowerSrc = ASSUMED_POWER, "tebakan"
-
 local manualMode, manualGroup = nil, nil
 
 _G.SetAssumedPower = function(p)
     ASSUMED_POWER = math.clamp(p or 0.5, 0, 1)
-    print(string.format("[Line v17] Power cadangan=%.2f", ASSUMED_POWER))
 end
-
 _G.LockPower = function(p)
     if type(p) == "number" then manualPower = math.clamp(p, 0, 1) else manualPower = nil end
-    print("[Line v17] Power dikunci:", manualPower and string.format("%.2f", manualPower) or "AUTO (live)")
 end
-
 _G.SetSpin = function(x, y)
     SPIN_X = math.clamp(x or 0, -1, 1)
     SPIN_Y = math.clamp(y or 0, -1, 1)
-    print(string.format("[Line v17] Spin x=%.2f y=%.2f", SPIN_X, SPIN_Y))
 end
-
 _G.SetMode = function(m)
     if m == 8 or m == 9 then manualMode = m else manualMode = nil end
-    print("[Line v17] Mode manual:", tostring(manualMode or "AUTO"))
 end
-
 _G.SetGroup = function(g)
     local s = string.lower(tostring(g or ""))
     if s == "solid" or s == "kecil" or s == "penuh" then manualGroup = "Solid"
     elseif s == "stripe" or s == "besar" or s == "belang" then manualGroup = "Stripe"
     elseif s == "open" or s == "bebas" then manualGroup = "Open"
     else manualGroup = nil end
-    print("[Line v17] Grup manual:", tostring(manualGroup or "AUTO"))
 end
 
 local function getBallGroup(id)
@@ -664,18 +621,17 @@ end
 local lastWarn = nil
 local function warnOnce(msg)
     msg = tostring(msg)
-    if msg ~= lastWarn then lastWarn = msg; warn("[Line v17] " .. msg) end
+    if msg ~= lastWarn then lastWarn = msg; warn("[Line v18.3] " .. msg) end
 end
 
 -- ══════════════════════════════════════════════════════
--- SUMBER POSISI BOLA
---   1) hook Physics.Predict/IsFree/... (tabel bola yang dipakai game sendiri)
---   2) state dari method TableView (Render/Update/...)
---   3) scan isi instance TableView
+-- BALL SOURCE + HOOKS (PER-VIEW)
 -- ══════════════════════════════════════════════════════
-local capturedBalls, tableState, scannedBalls = nil, nil, nil
-local lastScan = 0
-local sourceName = nil
+local capturedBalls = nil
+local capturedPrimary = false
+local tableStateByView = {}
+local scannedBallsByView = {}
+local lastScanByView = {}
 
 local function readXY(b)
     if type(b) ~= "table" then return nil end
@@ -696,8 +652,23 @@ local function looksLikeBalls(t)
     return false
 end
 
+local function extractBalls(state)
+    if type(state) ~= "table" then return nil end
+    local b = state.balls or state.Balls or state.Bola
+    if looksLikeBalls(b) then return b end
+    if looksLikeBalls(state) then return state end
+    return nil
+end
+
+local function isConsistent(src, cueX, cueY)
+    if not src or not cueX or not cueY then return false end
+    local cx, cy = readXY(src[0])
+    if not cx then return false end
+    local dx, dy = cx - cueX, cy - cueY
+    return dx * dx + dy * dy < CUE_CONSISTENCY_R * CUE_CONSISTENCY_R
+end
+
 local hookedPhysics, hookedView = {}, {}
-local capturedPrimary = false -- sudah pernah menangkap dari Physics.Predict?
 
 for _, name in ipairs({ "Predict", "IsFree", "NearestFree", "FreeSpot" }) do
     local f = Physics[name]
@@ -705,8 +676,6 @@ for _, name in ipairs({ "Predict", "IsFree", "NearestFree", "FreeSpot" }) do
         local primary = (name == "Predict")
         local ok = pcall(function()
             Physics[name] = function(balls, ...)
-                -- Predict = fungsi bidik, sumber paling stabil. Lainnya hanya dipakai bila Predict belum pernah terlihat
-                -- (mencegah tabel bola berpindah-pindah antar sumber -> garis kedip)
                 if type(balls) == "table" and balls ~= capturedBalls and (primary or not capturedPrimary)
                     and looksLikeBalls(balls) then
                     capturedBalls = balls
@@ -725,8 +694,8 @@ for _, name in ipairs({ "Render", "Update", "SetState", "Sync", "Apply", "Refres
         local ok = pcall(function()
             TableView[name] = function(self, state, ...)
                 if type(state) == "table" then
-                    local b = state.balls or state.Balls or state.Bola
-                    if looksLikeBalls(b) or looksLikeBalls(state) then tableState = state end
+                    local b = extractBalls(state)
+                    if b then tableStateByView[self] = b end
                 end
                 return f(self, state, ...)
             end
@@ -755,19 +724,23 @@ local function findInView(view)
     return best
 end
 
-local function currentBallSource(view, now)
-    if capturedBalls then return capturedBalls, "predict-hook" end
-    if tableState then
-        local b = tableState.balls or tableState.Balls or tableState.Bola
-        if looksLikeBalls(b) then return b, "state.balls" end
-        if looksLikeBalls(tableState) then return tableState, "state" end
+local function currentBallSource(view, cueX, cueY, now)
+    if capturedBalls and isConsistent(capturedBalls, cueX, cueY) then
+        return capturedBalls, "predict-hook", true
     end
-    if now - lastScan > 1 then
-        lastScan = now
-        scannedBalls = findInView(view)
+    local st = tableStateByView[view]
+    if st and isConsistent(st, cueX, cueY) then
+        return st, "state-per-view", true
     end
-    if scannedBalls then return scannedBalls, "view-scan" end
-    return nil, nil
+    if now - (lastScanByView[view] or 0) > 1 then
+        lastScanByView[view] = now
+        scannedBallsByView[view] = findInView(view)
+    end
+    local sc = scannedBallsByView[view]
+    if sc and isConsistent(sc, cueX, cueY) then
+        return sc, "view-scan", true
+    end
+    return nil, "inconsistent", false
 end
 
 local function snapshot(src, cueX, cueY, pred)
@@ -781,7 +754,6 @@ local function snapshot(src, cueX, cueY, pred)
         end
     end
     map[0] = { x = cueX, y = cueY }
-    -- jaring pengaman: bola yang ditunjuk game tapi tidak terbaca
     if pred and pred.Ball and not map[pred.Ball] and pred.ObjectX then
         map[pred.Ball] = {
             x = pred.X + pred.ObjectX * Radius * 2,
@@ -791,9 +763,7 @@ local function snapshot(src, cueX, cueY, pred)
     return map
 end
 
--- ══════════════════════════════════════════════════════
 -- WARNA
--- ══════════════════════════════════════════════════════
 local C_CUE    = Color3.fromRGB(255, 255, 255)
 local C_AFTER  = Color3.fromRGB(0,   210, 255)
 local C_OBJ    = Color3.fromRGB(255, 170,  40)
@@ -801,20 +771,14 @@ local C_RING   = Color3.fromRGB(160, 160, 160)
 local C_RING_A = Color3.fromRGB(50,  255,  90)
 local C_TARGET = Color3.fromRGB(90,  200,  80)
 local C_BAD    = Color3.fromRGB(235, 60,   60)
-
 local W_MAIN, W_AFTER, W_OBJ = 0.15, 0.12, 0.15
 
--- ══════════════════════════════════════════════════════
--- DETEKSI MODE (8/9-ball) & GRUP (kecil/besar)
---   Mode : manual > teks GUI game > susunan bola di meja > default 8
---   Grup : manual > teks GUI game (callout "dapat bola" / kartu pemain) > bebas
--- ══════════════════════════════════════════════════════
+-- DETEKSI
 local S  = BilliardConfig.Strings or {}
 local GC = BilliardConfig.Gui or {}
 local SG = S.Groups or {}
 
 local function up(x) return string.upper(tostring(x or "")) end
-
 local W_SOLID  = up(SG.Solid  or "PENUH")
 local W_STRIPE = up(SG.Stripe or "BELANG")
 
@@ -830,7 +794,6 @@ local function otherGroup(g)
     return nil
 end
 
--- "%s dapat bola %s" -> pola Lua "^(.-) DAPAT BOLA (.-)$"  (literal di-uppercase)
 local function fmtToPattern(fmt)
     local out, i = {}, 1
     while i <= #fmt do
@@ -891,7 +854,6 @@ local function visibleTexts(root)
     return out
 end
 
--- cari grup di "kartu pemain" (naik maks 4 level dari label nama kita)
 local function cardGroup(entry, root)
     local A = entry.o.Parent
     for _ = 1, 4 do
@@ -905,7 +867,7 @@ local function cardGroup(entry, root)
             end
         end
         if n == 1 then return found end
-        if n >= 2 then return nil end -- terlalu tinggi: kartu lawan ikut terbaca
+        if n >= 2 then return nil end
         A = A.Parent
     end
     return nil
@@ -916,7 +878,6 @@ local function scanGui()
     if not root then return nil end
     local res = {}
     local texts = visibleTexts(root)
-
     local h8, h9 = false, false
     for _, t in ipairs(texts) do
         if t.up:find(W_MODE9, 1, true) or t.up:match(P_TARGET) then h9 = true end
@@ -928,7 +889,6 @@ local function scanGui()
         end
     end
     if h9 and not h8 then res.mode = 9 elseif h8 and not h9 then res.mode = 8 end
-
     if not res.group and #myNames > 0 then
         local top = root:FindFirstChild(GC.Top or "Top")
         local cards = top and visibleTexts(top) or texts
@@ -943,7 +903,8 @@ local function scanGui()
     return res
 end
 
-local R = { mode = 8, modeSrc = "default", group = "Open", groupSrc = "default", set = {}, count = 0, key = "8|Open" }
+local R = { mode = 8, modeSrc = "default", group = "Open", groupSrc = "default",
+            set = {}, count = 0, key = "8|Open" }
 local guiMode, guiGroup, inferMode = nil, nil, nil
 local prevCount = 0
 
@@ -956,7 +917,6 @@ local function updateRules(src)
     local all9 = true
     for id = 1, 9 do if not set[id] then all9 = false end end
 
-    -- rak baru: reset ingatan grup/mode
     if count == 15 and prevCount ~= 15 then
         guiGroup, guiMode, inferMode = nil, nil, 8
     elseif count == 9 and maxId == 9 and all9 and prevCount ~= 9 then
@@ -989,14 +949,12 @@ local function updateRules(src)
     R.key = mode .. "|" .. group
 end
 
--- konteks aturan dibekukan saat simulasi dimulai
 local function makeCtx(map)
     local set, count = {}, 0
     for id = 1, 15 do if map[id] then set[id] = true; count = count + 1 end end
     return { mode = R.mode, group = R.group, set = set, count = count }
 end
 
--- warna bola pertama yang kena: hijau = sah, merah = pelanggaran
 local function makeLegal(ctx)
     local isBreak = (ctx.mode == 8 and ctx.count >= 15) or (ctx.mode == 9 and ctx.count >= 9)
     local low
@@ -1033,13 +991,12 @@ local function hudText()
     else
         body = up(SG.Open or "MEJA BEBAS")
     end
-    local pw = string.format("PWR %d%%%s", math.floor(curPower * 100 + 0.5), (curPowerSrc == "live" or curPowerSrc == "manual") and "" or "*")
+    local pw = string.format("PWR %d%%%s", math.floor(curPower * 100 + 0.5),
+        (curPowerSrc == "live" or curPowerSrc == "manual") and "" or "*")
     return head .. "  •  " .. body .. "  •  " .. pw
 end
 
--- ══════════════════════════════════════════════════════
--- HUD kecil (hasil deteksi)
--- ══════════════════════════════════════════════════════
+-- HUD
 local hudGui, hudLabel, hudShown, hudLast = nil, nil, false, nil
 if SHOW_HUD then
     pcall(function()
@@ -1072,9 +1029,7 @@ local function setHud(visible)
     if visible ~= hudShown then hudShown = visible; hudLabel.Visible = visible end
 end
 
--- ══════════════════════════════════════════════════════
 -- POOL BEAM & DOT
--- ══════════════════════════════════════════════════════
 local folder = Instance.new("Folder")
 folder.Name   = "BilliardLines"
 folder.Parent = workspace.Terrain
@@ -1106,12 +1061,59 @@ for i = 1, MAX_DOTS do
     dots[i] = p
 end
 
-local si, di = 0, 0
-local prevSi, prevDi = 0, 0
+-- Pocket rings persisten
+local pocketRingParts = {}
+local pocketRingState = {}
+for i, pk in ipairs(Pockets) do
+    local part = Instance.new("Part")
+    part.Name = "BilliardPocketRing_" .. i
+    part.Shape = Enum.PartType.Ball
+    part.Material = Enum.Material.Neon
+    part.Anchored = true
+    part.CanCollide = false
+    part.CastShadow = false
+    part.Size = Vector3.new(pk[3] * 2, pk[3] * 2, pk[3] * 2)
+    part.Color = C_RING
+    part.Transparency = 1
+    part.Position = Vector3.new(pk[1], 0.8, pk[2])
+    part.Parent = folder
+    pocketRingParts[i] = part
+    pocketRingState[i] = { color = C_RING, pendingColor = nil, pendingSince = 0 }
+end
+
+local function updatePocketRings(view, activeColors, now)
+    for i, pk in ipairs(Pockets) do
+        local part = pocketRingParts[i]
+        local state = pocketRingState[i]
+        if part and state then
+            local newColor = (activeColors and activeColors[i]) or C_RING
+            local ok, wp = pcall(t2w, view, pk[1], pk[2])
+            if ok and wp then part.Position = wp end
+            if newColor ~= state.color then
+                if state.pendingColor ~= newColor then
+                    state.pendingColor = newColor
+                    state.pendingSince = now
+                elseif now - state.pendingSince >= POCKET_COMMIT_DELAY then
+                    state.color = newColor
+                    state.pendingColor = nil
+                    part.Color = newColor
+                end
+            else
+                state.pendingColor = nil
+            end
+            part.Transparency = (state.color == C_RING) and 0.45 or 0.25
+        end
+    end
+end
+
+local si, di, prevSi, prevDi = 0, 0, 0, 0
 
 local function hideAll()
     for i = 1, MAX_SEGS do segs[i].beam.Enabled = false end
     for i = 1, MAX_DOTS do dots[i].Transparency = 1 end
+    for i, part in ipairs(pocketRingParts) do
+        if part then part.Transparency = 1 end
+    end
     si, di, prevSi, prevDi = 0, 0, 0, 0
 end
 
@@ -1151,13 +1153,6 @@ local function useDot(wp, color, size, alpha)
     d.Position = wp
 end
 
--- ══════════════════════════════════════════════════════
--- DECODE HASIL SIMULASI (format sama dengan emit() di Physics.Simulate)
---   Keys = flat, 11 angka per record:
---   [id, t, x, y, vx, vy, ax, ay, spinX, spinY, impuls]
---   ax,ay = 0  -> menggelinding (lurus)  | ax,ay != 0 -> slide (parabola)
---   impuls > 0 -> tabrakan bola | impuls < 0 -> pantulan rail/jaw | 0 -> ganti fase
--- ══════════════════════════════════════════════════════
 local function keyPos(k, t)
     local dt = t - k[1]
     if dt < 0 then dt = 0 end
@@ -1176,17 +1171,12 @@ end
 local function addSegments(out, k, tEnd, endX, endY, color, alpha, width)
     local dur = tEnd - k[1]
     local n = 1
-    if not (k[6] == 0 and k[7] == 0) and dur > 0.04 then
-        n = SLIDE_SAMPLES -- jumlah potongan konstan untuk slide -> jumlah beam tidak naik-turun antar frame
-    end
+    if not (k[6] == 0 and k[7] == 0) and dur > 0.04 then n = SLIDE_SAMPLES end
     local px, py = k[2], k[3]
     for s = 1, n do
         local x, y
-        if s == n and endX then
-            x, y = endX, endY
-        else
-            x, y = keyPos(k, k[1] + dur * s / n)
-        end
+        if s == n and endX then x, y = endX, endY
+        else x, y = keyPos(k, k[1] + dur * s / n) end
         local dx, dy = x - px, y - py
         if dx * dx + dy * dy > 0.0016 then
             out[#out + 1] = { px, py, x, y, color, alpha, width }
@@ -1222,7 +1212,7 @@ local function buildDraw(res, ctx, truncated)
         end
     end
     for _, p in ipairs(res.Pots or {}) do
-        if p.Ball == 0 then D.pockets[p.Pocket] = C_BAD end -- scratch menimpa warna lain
+        if p.Ball == 0 then D.pockets[p.Pocket] = C_BAD end
     end
 
     local firstId = res.First
@@ -1230,7 +1220,7 @@ local function buildDraw(res, ctx, truncated)
 
     local ids = {}
     for id in pairs(tracks) do ids[#ids + 1] = id end
-    table.sort(ids) -- urutan tetap: bola 0 dulu -> indeks beam stabil antar frame
+    table.sort(ids)
 
     for _, id in ipairs(ids) do
         local list = tracks[id]
@@ -1238,24 +1228,20 @@ local function buildDraw(res, ctx, truncated)
             if a[1] ~= b[1] then return a[1] < b[1] end
             return a[11] < b[11]
         end)
-
         local bounces, hitBall, moved = 0, false, false
         local tPot = potT[id]
         local lastX, lastY = list[1][2], list[1][3]
 
         if id == firstId then
-            outD[#outD + 1] = { list[1][2], list[1][3], firstColor, 0.85, 0.6 } -- sorot bola target
+            outD[#outD + 1] = { list[1][2], list[1][3], firstColor, 0.85, 0.6 }
         end
-
         for i = 1, #list do
             local k = list[i]
             local imp = k[10]
-
-            if imp < 0 then
-                bounces = bounces + 1
+            if imp < 0 then bounces = bounces + 1
             elseif imp > 0 and id == 0 and not hitBall then
                 hitBall = true
-                outD[#outD + 1] = { k[2], k[3], C_CUE, Radius * 2, 0.5 } -- bola putih saat kontak
+                outD[#outD + 1] = { k[2], k[3], C_CUE, Radius * 2, 0.5 }
             end
             if bounces > MAX_RAIL_BOUNCES then break end
 
@@ -1284,8 +1270,6 @@ local function buildDraw(res, ctx, truncated)
                 moved = true
             end
         end
-
-        -- penanda ujung jalur: SELALU digambar (terpotong horizon -> lebih pudar) supaya tidak muncul/hilang
         if moved and not tPot then
             local f = res.Final and res.Final[id]
             local ex = (f and f.x) or lastX
@@ -1298,18 +1282,7 @@ local function buildDraw(res, ctx, truncated)
             end
         end
     end
-
     return D
-end
-
--- ══════════════════════════════════════════════════════
--- DRAW
--- ══════════════════════════════════════════════════════
-local function drawRings(view, active)
-    for i, p in ipairs(Pockets) do
-        local c = active and active[i]
-        useDot(t2w(view, p[1], p[2]), c or C_RING, p[3] * 2, c and 0.25 or 0.45)
-    end
 end
 
 local function drawPaths(view, D)
@@ -1324,15 +1297,12 @@ local function drawPaths(view, D)
 end
 
 local function drawQuick(view, d)
-    -- hanya sebelum hasil simulasi PERTAMA tersedia
     local ex, ey = d.pred.X or d.cueX, d.pred.Y or d.cueY
     useSeg(t2w(view, d.cueX, d.cueY), t2w(view, ex, ey), C_CUE, 0.05, W_MAIN)
     useDot(t2w(view, ex, ey), C_CUE, 0.3, 0.3)
 end
 
--- ══════════════════════════════════════════════════════
--- POWER LIVE: baca label persen ("NN%") di bar TEMBAK + ingat power tembakan terakhir
--- ══════════════════════════════════════════════════════
+-- Power live
 local powerLabel, lastPowerFind = nil, -10
 local livePct, peakPct, lastShotPower = 0, 0, nil
 
@@ -1361,13 +1331,7 @@ end
 local function updatePower(now)
     if (not powerLabel or not powerLabel.Parent) and now - lastPowerFind > 1 then
         lastPowerFind = now
-        local found = findPowerLabel()
-        if found and found ~= powerLabel then
-            local path = found.Name
-            pcall(function() path = found:GetFullName() end)
-            print("[Line v17] label power ditemukan: " .. path .. " = " .. tostring(found.Text))
-        end
-        powerLabel = found
+        powerLabel = findPowerLabel()
     end
     if not powerLabel then return end
     local ok, txt = pcall(function() return powerLabel.Text end)
@@ -1377,7 +1341,7 @@ local function updatePower(now)
         livePct = pct
         if pct > peakPct then peakPct = pct end
     else
-        if peakPct > 0 then lastShotPower = peakPct / 100; peakPct = 0 end -- baru dilepas: ingat power tembakan itu
+        if peakPct > 0 then lastShotPower = peakPct / 100; peakPct = 0 end
         livePct = 0
     end
 end
@@ -1389,15 +1353,12 @@ local function effectivePower()
     return ASSUMED_POWER, "tebakan"
 end
 
--- ══════════════════════════════════════════════════════
 -- SIMULASI
--- ══════════════════════════════════════════════════════
 local simToken, runningSig, failedSig = 0, nil, nil
 local good, goodSig, goodTime, drawnD = nil, nil, 0, nil
 local lastRT, rtInterval, rtEma, rtHorizon, lastAdj = 0, RT_MIN_INTERVAL, 0, LINE_SECONDS, 0
-local stats = { sims = 0, simFails = 0, quick = 0, redraws = 0, simMs = 0, maxMs = 0 } -- diagnostik
+local stats = { sims = 0, simFails = 0, quick = 0, redraws = 0, simMs = 0, maxMs = 0 }
 
--- ok, hasil, waktu CPU, horizon yang dipakai
 local function simulate(map, dx, dy, power)
     if FAST_OK then
         local t0 = os.clock()
@@ -1407,40 +1368,6 @@ local function simulate(map, dx, dy, power)
     end
     local ok, res, took = runSync(map, dx, dy, rtHorizon, power)
     return ok, res, took, rtHorizon
-end
-
--- cadangan terakhir (tanpa simulasi sinkron): simulasi asli async, garis lama tetap tampil sampai siap
-local function startSim(sig, d, srcTbl, dx, dy, power)
-    local map = snapshot(srcTbl, d.cueX, d.cueY, d.pred)
-    local ctx = makeCtx(map)
-    local token = simToken
-    runningSig = sig
-
-    task.spawn(function()
-        local params = {
-            DirX = dx, DirY = dy,
-            Power = power, SpinX = SPIN_X, SpinY = SPIN_Y,
-            Yield = function()
-                if token ~= simToken then error("line:stale", 0) end
-                task.wait()
-                if token ~= simToken then error("line:stale", 0) end
-            end,
-        }
-        local ok, res = pcall(origSimulate, map, params)
-        if token ~= simToken then return end
-        if ok and type(res) == "table" then
-            local ok2, D = pcall(buildDraw, res, ctx, false)
-            if ok2 then
-                good, goodSig, goodTime = D, sig, os.clock()
-            else
-                failedSig = sig
-                warnOnce("buildDraw gagal: " .. tostring(D))
-            end
-        else
-            failedSig = sig
-            warnOnce("Physics.Simulate gagal: " .. tostring(res))
-        end
-    end)
 end
 
 local function computeSig(d, src, power)
@@ -1462,13 +1389,23 @@ local function computeSig(d, src, power)
     return sig, dx, dy
 end
 
+local function visualSame(a, b)
+    if not a or not b then return false end
+    if #a.segs ~= #b.segs or #a.dots ~= #b.dots then return false end
+    for i = 1, #a.segs do
+        local sa, sb = a.segs[i], b.segs[i]
+        if math.abs(sa[1] - sb[1]) > BEAM_POS_TOLERANCE
+           or math.abs(sa[2] - sb[2]) > BEAM_POS_TOLERANCE
+           or math.abs(sa[3] - sb[3]) > BEAM_POS_TOLERANCE
+           or math.abs(sa[4] - sb[4]) > BEAM_POS_TOLERANCE then
+            return false
+        end
+    end
+    return true
+end
+
 -- ══════════════════════════════════════════════════════
--- STATE GUIDE + UPDATE
---   Garis kita MENGIKUTI status guide bawaan. Semua sinyal "mati" (HideGuide,
---   ShowGuide giliran lawan / tanpa pred) diberi toleransi HIDE_GRACE; satu sinyal
---   "hidup" membatalkannya. Tanpa timeout -> saat diam garis tetap tampil.
---   update() dijalankan DI DALAM hook ShowGuide (frame yang sama dengan garis bawaan,
---   jadi tidak tertinggal) dan juga tiap RenderStepped (untuk idle/sembunyi).
+-- STATE + UPDATE (VIEW-FILTERED WITH SWITCH SUPPORT)
 -- ══════════════════════════════════════════════════════
 local lastData, guideOn = nil, false
 local offSince = nil
@@ -1479,42 +1416,66 @@ local curSig, sigTime = nil, 0
 local failSig = nil
 local lastDetect = 0
 local drawn = false
-local update -- forward
+local sourceName = nil
+local update
 
 local origShow = TableView.ShowGuide
 local origHide = TableView.HideGuide
 
 TableView.ShowGuide = function(self, cueX, cueY, pred, myTurn, bad)
     local r = origShow(self, cueX, cueY, pred, myTurn, bad)
+
+    -- ⭐ FIX: Kalau myTurn=true dan pred ada, PASTI meja kita
+    -- (meja lain tidak mungkin bilang giliran kita)
     if myTurn and pred then
+        local viewChanged = (lastData ~= nil) and (lastData.view ~= self)
         local prev = lastData
-        if not prev or (prev.cueX - cueX) ^ 2 + (prev.cueY - cueY) ^ 2 > 1e-4 then
+        if not prev or prev.view ~= self or (prev.cueX - cueX) ^ 2 + (prev.cueY - cueY) ^ 2 > 1e-4 then
             cueMatched, mismatchSince = false, nil
         end
         lastData = { view = self, cueX = cueX, cueY = cueY, pred = pred }
         guideOn = true
         offSince = nil
         needNativeHide = true
+
+        -- ⭐ FIX: View berubah (pindah meja) → reset semua cache bola
+        if viewChanged then
+            capturedBalls = nil
+            capturedPrimary = false
+            tableStateByView = {}
+            scannedBallsByView = {}
+            lastScanByView = {}
+            good, goodSig, drawnD, curSig, failSig = nil, nil, nil, nil, nil
+            print("[Line v18.3] pindah meja terdeteksi → reset cache bola")
+        end
+
         if active and update then
             local ok, err = pcall(update, os.clock())
             if not ok then warnOnce("update: " .. tostring(err)) end
         end
     else
-        offSince = offSince or os.clock()
+        -- Non-myTurn: hanya set offSince kalau ini memang view kita
+        -- (cegah meja lain bikin kedip)
+        if lastData and lastData.view == self then
+            offSince = offSince or os.clock()
+        end
     end
     return r
 end
 
 TableView.HideGuide = function(self, ...)
-    offSince = offSince or os.clock()
-    return -- penyembunyian ditunda di loop supaya tidak berkedip
+    -- Hanya respons kalau ini view kita
+    if lastData and lastData.view == self then
+        offSince = offSince or os.clock()
+    end
+    return
 end
 
 local function cleanup()
     if drawn then hideAll(); drawn = false end
     if needNativeHide and lastData then
         needNativeHide = false
-        pcall(origHide, lastData.view) -- bersihkan guide bawaan game
+        pcall(origHide, lastData.view)
     end
     setHud(false)
     good, goodSig, drawnD, curSig, failSig = nil, nil, nil, nil, nil
@@ -1523,6 +1484,8 @@ local function cleanup()
 end
 
 update = function(now)
+    if not active then return end
+
     if guideOn and offSince and now - offSince > HIDE_GRACE then
         guideOn = false
     end
@@ -1532,17 +1495,16 @@ update = function(now)
     end
 
     local d = lastData
-    local src, srcName = currentBallSource(d.view, now)
-    if srcName ~= sourceName then
-        sourceName = srcName
-        if srcName then
-            print("[Line v17] sumber posisi bola: " .. srcName)
+    local src, srcName2, consistent = currentBallSource(d.view, d.cueX, d.cueY, now)
+    if srcName2 ~= sourceName then
+        sourceName = srcName2
+        if consistent then
+            print("[Line v18.3] sumber bola: " .. srcName2)
         else
-            warn("[Line v17] posisi bola TIDAK terbaca -> pantulan ke bola tidak ikut. Jalankan _G.LineInfo()")
+            warn("[Line v18.3] sumber bola inconsistent → fallback ke pred")
         end
     end
 
-    -- cadangan: kalau game tidak memanggil HideGuide saat menembak, deteksi dari bola putih yang bergerak
     do
         local cx, cy = readXY(src and src[0])
         if cx then
@@ -1562,14 +1524,14 @@ update = function(now)
         end
     end
 
-    -- deteksi mode & grup (berkala)
     if now - lastDetect >= DETECT_INTERVAL then
         lastDetect = now
-        local ok, err = pcall(updateRules, src)
-        if not ok then warnOnce("deteksi aturan gagal: " .. tostring(err)) end
+        if consistent then
+            local ok, err = pcall(updateRules, src)
+            if not ok then warnOnce("deteksi aturan gagal: " .. tostring(err)) end
+        end
     end
 
-    -- power live (dibaca tiap frame; murah)
     updatePower(now)
     local power, psrc = effectivePower()
     power = math.floor(power * 100 + 0.5) / 100
@@ -1581,11 +1543,10 @@ update = function(now)
 
     if sig ~= curSig then
         curSig, sigTime = sig, now
-        simToken = simToken + 1 -- batalkan simulasi async lama
+        simToken = simToken + 1
         runningSig = nil
     end
 
-    -- SIMULASI. Hasil lama tetap ditampilkan sampai hasil baru siap -> tidak ada kedip.
     if FAST_OK or CAN_MUTATE then
         if goodSig ~= sig and failSig ~= sig and now - lastRT >= rtInterval then
             lastRT = now
@@ -1608,52 +1569,38 @@ update = function(now)
                 stats.simFails = stats.simFails + 1
                 warnOnce("Simulasi gagal: " .. tostring(res))
             end
-            -- laju simulasi menyesuaikan CPU lewat INTERVAL
             rtEma = (rtEma == 0) and took or (rtEma * 0.7 + took * 0.3)
             rtInterval = math.clamp(rtEma / RT_CPU_SHARE, RT_MIN_INTERVAL, 0.25)
-            if not FAST_OK then -- hanya simulasi asli (berat) yang boleh memendekkan horizon
-                if rtEma > 0.02 and now - lastAdj > 1.5 and rtHorizon > 1.2 then
-                    rtHorizon = math.max(1.2, rtHorizon * 0.85); lastAdj = now
-                elseif rtEma < 0.004 and now - lastAdj > 3 and rtHorizon < LINE_SECONDS then
-                    rtHorizon = math.min(LINE_SECONDS, rtHorizon * 1.1); lastAdj = now
-                end
-            end
-        end
-    else
-        if goodSig ~= sig and runningSig ~= sig and failedSig ~= sig and (now - sigTime) >= DEBOUNCE then
-            startSim(sig, d, src, dx, dy, power)
         end
     end
 
-    -- gagal terus-menerus > 0.5 dtk -> jangan pertahankan garis basi
     if good and goodSig ~= sig and (failSig == sig or failedSig == sig) and now - goodTime > 0.5 then
         good, drawnD = nil, nil
     end
 
-    -- GAMBAR: hanya saat hasil berubah
     if good then
         if good ~= drawnD then
-            beginFrame()
-            local ok, err = pcall(function()
-                drawRings(d.view, good.pockets)
-                drawPaths(d.view, good)
-            end)
-            endFrame()
-            drawn = true
-            stats.redraws = stats.redraws + 1
-            if ok then drawnD = good else drawnD = nil; warnOnce(err) end
+            if not visualSame(good, drawnD) then
+                beginFrame()
+                local ok, err = pcall(function() drawPaths(d.view, good) end)
+                endFrame()
+                drawn = true
+                stats.redraws = stats.redraws + 1
+                if ok then drawnD = good else drawnD = nil; warnOnce(err) end
+            else
+                drawnD = good
+            end
         end
     else
         stats.quick = stats.quick + 1
         beginFrame()
-        local ok, err = pcall(function()
-            drawRings(d.view, nil)
-            drawQuick(d.view, d)
-        end)
+        local ok, err = pcall(function() drawQuick(d.view, d) end)
         endFrame()
         drawn, drawnD = true, nil
         if not ok then warnOnce(err) end
     end
+
+    updatePocketRings(d.view, good and good.pockets, now)
 end
 
 local frameConn = RunService.RenderStepped:Connect(function()
@@ -1663,47 +1610,153 @@ local frameConn = RunService.RenderStepped:Connect(function()
 end)
 
 -- ══════════════════════════════════════════════════════
--- DEBUG
+-- GUI
 -- ══════════════════════════════════════════════════════
-_G.LineRules = function()
-    print(string.format("[Line v17] MODE=%s (sumber: %s) | GRUP=%s (sumber: %s) | bola di meja=%d",
-        R.mode == 9 and "9-BALL" or "8-BALL", R.modeSrc, R.group, R.groupSrc, R.count))
-    print(string.format("   guiMode=%s guiGroup=%s inferMode=%s manualMode=%s manualGroup=%s",
-        tostring(guiMode), tostring(guiGroup), tostring(inferMode), tostring(manualMode), tostring(manualGroup)))
+local parentGui = (gethui and gethui()) or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+local connections = {}
+
+local function createGui()
+    local old = parentGui:FindFirstChild("BilliardLongLineGui")
+    if old then old:Destroy() end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "BilliardLongLineGui"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 100
+    gui.Parent = parentGui
+
+    local main = Instance.new("Frame")
+    main.Name = "Main"
+    main.Size = UDim2.fromOffset(270, 160)
+    main.Position = UDim2.new(0, 20, 0, 20)
+    main.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+    main.BackgroundTransparency = 0.08
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.Draggable = true
+    main.Parent = gui
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
+    local stroke = Instance.new("UIStroke", main)
+    stroke.Color = Color3.fromRGB(0, 255, 255)
+    stroke.Thickness = 1
+    stroke.Transparency = 0.5
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -75, 0, 32)
+    title.Position = UDim2.fromOffset(10, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "LINE PANJANG v18.3"
+    title.TextColor3 = Color3.fromRGB(0, 255, 255)
+    title.TextSize = 14
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = main
+
+    local minBtn = Instance.new("TextButton")
+    minBtn.Size = UDim2.fromOffset(28, 28)
+    minBtn.Position = UDim2.new(1, -64, 0, 2)
+    minBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    minBtn.Text = "—"
+    minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    minBtn.Font = Enum.Font.GothamBold
+    minBtn.TextSize = 16
+    minBtn.Parent = main
+    Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.fromOffset(28, 28)
+    closeBtn.Position = UDim2.new(1, -32, 0, 2)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+    closeBtn.Text = "×"
+    closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 18
+    closeBtn.Parent = main
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+    local toggle = Instance.new("TextButton")
+    toggle.Size = UDim2.new(1, -20, 0, 44)
+    toggle.Position = UDim2.fromOffset(10, 48)
+    toggle.BackgroundColor3 = Color3.fromRGB(40, 150, 90)
+    toggle.Text = "ON"
+    toggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+    toggle.Font = Enum.Font.GothamBold
+    toggle.TextSize = 18
+    toggle.Parent = main
+    Instance.new("UICorner", toggle).CornerRadius = UDim.new(0, 8)
+
+    local status = Instance.new("TextLabel")
+    status.Size = UDim2.new(1, -20, 0, 28)
+    status.Position = UDim2.fromOffset(10, 104)
+    status.BackgroundTransparency = 1
+    status.Text = "Status: ON • Anti-Kedip"
+    status.TextColor3 = Color3.fromRGB(200, 200, 200)
+    status.TextSize = 13
+    status.Font = Enum.Font.Gotham
+    status.Parent = main
+
+    local restore = Instance.new("TextButton")
+    restore.Size = UDim2.fromOffset(180, 30)
+    restore.Position = UDim2.fromOffset(10, 48)
+    restore.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+    restore.Text = "Buka Panel"
+    restore.TextColor3 = Color3.fromRGB(255, 255, 255)
+    restore.Font = Enum.Font.GothamBold
+    restore.TextSize = 12
+    restore.Visible = false
+    restore.Parent = main
+    Instance.new("UICorner", restore).CornerRadius = UDim.new(0, 8)
+
+    return { gui = gui, main = main, toggle = toggle, status = status,
+             minBtn = minBtn, closeBtn = closeBtn, restore = restore }
 end
 
-_G.LineGui = function()
-    local root = guiRoot()
-    if not root then print("[Line v17] GUI Billiard tidak ditemukan (PlayerGui." .. tostring(GC.ScreenGui) .. "." .. tostring(GC.Root) .. ")"); return end
-    print("[Line v17] teks GUI yang sedang terlihat:")
-    for _, t in ipairs(visibleTexts(root)) do
-        local path = t.o.Name
-        pcall(function() path = t.o:GetFullName() end)
-        print(string.format("   %s = %q", path, t.raw))
-    end
+local UI = createGui()
+
+local function setEnabled(on)
+    active = on
+    if not on then hideAll(); drawn = false end
+    UI.toggle.Text = on and "ON" or "OFF"
+    UI.toggle.BackgroundColor3 = on and Color3.fromRGB(40, 150, 90) or Color3.fromRGB(45, 45, 55)
+    UI.status.Text = on and "Status: ON • Anti-Kedip" or "Status: OFF"
 end
 
+local function setMinimized(min)
+    UI.toggle.Visible = not min
+    UI.status.Visible = not min
+    UI.restore.Visible = min
+    UI.main.Size = min and UDim2.fromOffset(270, 84) or UDim2.fromOffset(270, 160)
+end
+
+UI.toggle.MouseButton1Click:Connect(function() setEnabled(not active) end)
+UI.minBtn.MouseButton1Click:Connect(function() setMinimized(true) end)
+UI.restore.MouseButton1Click:Connect(function() setMinimized(false) end)
+
+UI.closeBtn.MouseButton1Click:Connect(function()
+    setEnabled(false)
+    pcall(function() if hudGui then hudGui:Destroy() end end)
+    UI.gui:Destroy()
+    for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+end)
+
+connections[#connections + 1] = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == Enum.KeyCode.RightShift then setEnabled(not active) end
+end)
+
+-- DEBUG
 _G.LineInfo = function()
-    local count = 0
-    local src = capturedBalls or scannedBalls
-    if src then for _, b in pairs(src) do if readXY(b) then count = count + 1 end end end
-    local names = {}
-    for n in pairs(hookedPhysics) do names[#names + 1] = n end
-    print(string.format("[Line v17] sumber bola=%s (%d bola) | hook Physics={%s}", tostring(sourceName), count, table.concat(names, ",")))
-    print(string.format("   simulasi=%s (%s) | interval=%.0fms | power=%.2f (%s) live=%d%% terakhir=%s | spin=(%.2f,%.2f)",
-        FAST_OK and "CEPAT" or "ASLI", tostring(FAST_WHY), rtInterval * 1000, curPower, curPowerSrc, livePct,
-        lastShotPower and string.format("%.2f", lastShotPower) or "-", SPIN_X, SPIN_Y))
-    print(string.format("   statistik: simulasi=%d (gagal %d) rata2=%.2fms maks=%.2fms | gambar ulang=%d | frame garis-cepat=%d",
-        stats.sims, stats.simFails, stats.sims > 0 and stats.simMs / stats.sims or 0, stats.maxMs, stats.redraws, stats.quick))
-    print(string.format("   label power=%s", powerLabel and (powerLabel.Name .. " = " .. tostring(powerLabel.Text)) or "TIDAK DITEMUKAN (jalankan _G.LineGui())"))
+    print("[Line v18.3] source=" .. tostring(sourceName) .. " | active=" .. tostring(active) .. " | guideOn=" .. tostring(guideOn))
+    print("   simulasi=" .. (FAST_OK and "CEPAT" or "ASLI") .. " | interval=" .. string.format("%.0fms", rtInterval * 1000))
+    print("   stats: sims=" .. stats.sims .. " fails=" .. stats.simFails .. " redraws=" .. stats.redraws .. " quick=" .. stats.quick)
     if lastData then
-        print("[Line v17] field TableView (instance):")
-        for k, v in pairs(lastData.view) do
-            local str = tostring(v)
-            if #str > 60 then str = str:sub(1, 60) .. "..." end
-            print(string.format("   %s [%s] = %s", tostring(k), type(v), str))
-        end
+        print("   lastData.view=" .. tostring(lastData.view) .. " cueX=" .. string.format("%.2f", lastData.cueX) .. " cueY=" .. string.format("%.2f", lastData.cueY))
     end
+end
+
+_G.LineRules = function()
+    print("[Line v18.3] MODE=" .. (R.mode == 9 and "9-BALL" or "8-BALL") .. " (" .. R.modeSrc .. ") | GRUP=" .. R.group .. " (" .. R.groupSrc .. ") | bola=" .. R.count)
 end
 
 _G.LineStats = function() return stats end
@@ -1720,9 +1773,11 @@ _G.StopLine = function()
     hideAll()
     for _, s in ipairs(segs) do pcall(function() s.a0:Destroy(); s.a1:Destroy(); s.beam:Destroy() end) end
     for _, p in ipairs(dots) do pcall(function() p:Destroy() end) end
+    for _, p in ipairs(pocketRingParts) do pcall(function() p:Destroy() end) end
     pcall(function() folder:Destroy() end)
     pcall(function() if hudGui then hudGui:Destroy() end end)
-    print("[Line v17] Stopped.")
+    pcall(function() if UI.gui then UI.gui:Destroy() end end)
+    print("[Line v18.3] Stopped.")
 end
 
-print(string.format("[Line v17] Ready. Power=%.2f | _G.LineRules() untuk cek deteksi mode/grup", ASSUMED_POWER))
+print("[Line v18.3] Ready — fix pindah meja. RightShift = toggle.")
