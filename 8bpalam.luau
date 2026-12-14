@@ -1,10 +1,12 @@
 --[[
-    BILLIARD EXTENDED LINE v18.3.4 — SILENT BUILD
+    BILLIARD EXTENDED LINE v18.3.4 — SILENT + MOBILE UI BUILD
+    Title: GATAA BILYARD ALAM VC
     ✅ Base: v18.3.3 (anti-kedip, pindah meja, red dead-end, garis ke pocket penuh)
     ✅ TableUpdate hook: liveBalls + liveActiveIds (buang bola yang sudah masuk lubang)
     ✅ snapshot filter: cegah ghost/potted ball disimulasikan -> garis oren liar hilang
     ✅ Garis oren (C_OBJ) hanya untuk bola aktif lain yang benar-benar kena (combo/cluster)
     ✅ Silent mode: print/warn shadowed, semua handler pcall, instance names obfuscated
+    ✅ Mobile UI: IS_MOBILE flag, HUD lebih kecil, UIScale auto-scale panel
 ]]
 
 -- ═══ SILENT MODE — shadow print/warn lokal ═══
@@ -15,6 +17,8 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players           = game:GetService("Players")
 local RunService        = game:GetService("RunService")
 local UserInputService  = game:GetService("UserInputService")
+
+local IS_MOBILE = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
 local BilliardConfig = require(ReplicatedStorage.MiniGames.Billiard.Config)
 local Physics        = require(ReplicatedStorage.MiniGames.Billiard.Physics)
@@ -1093,7 +1097,7 @@ local function hudText()
     return head .. "  •  " .. body .. "  •  " .. pw
 end
 
--- HUD
+-- HUD (mobile: lebih ramping + posisi bawah topbar)
 local hudGui, hudLabel, hudShown, hudLast = nil, nil, false, nil
 if SHOW_HUD then
     pcall(function()
@@ -1105,12 +1109,12 @@ if SHOW_HUD then
         hudGui.Parent = parent
         hudLabel = Instance.new("TextLabel")
         hudLabel.AnchorPoint = Vector2.new(0.5, 0)
-        hudLabel.Position = UDim2.new(0.5, 0, 0, 52)
-        hudLabel.Size = UDim2.new(0, 410, 0, 22)
+        hudLabel.Position = UDim2.new(0.5, 0, 0, IS_MOBILE and 66 or 52)
+        hudLabel.Size = UDim2.new(0, IS_MOBILE and 280 or 410, 0, IS_MOBILE and 20 or 22)
         hudLabel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
         hudLabel.BackgroundTransparency = 0.45
         hudLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-        hudLabel.TextSize = 14
+        hudLabel.TextSize = IS_MOBILE and 11 or 14
         hudLabel.TextStrokeTransparency = 0.6
         hudLabel.Visible = false
         hudLabel.Parent = hudGui
@@ -1767,7 +1771,7 @@ local function createGui()
     local main = Instance.new("Frame")
     main.Name = "Main"
     main.Size = UDim2.fromOffset(270, 160)
-    main.Position = UDim2.new(0, 20, 0, 20)
+    main.Position = IS_MOBILE and UDim2.new(0, 12, 0, 66) or UDim2.new(0, 20, 0, 20)
     main.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
     main.BackgroundTransparency = 0.08
     main.BorderSizePixel = 0
@@ -1780,13 +1784,33 @@ local function createGui()
     stroke.Thickness = 1
     stroke.Transparency = 0.5
 
+    -- ⭐ Auto-scale panel sesuai ukuran layar (mobile kecil = lebih kompak)
+    do
+        local ms = Instance.new("UIScale", main)
+        local cam = workspace.CurrentCamera
+        local function recalc()
+            if not cam then return end
+            local vp = cam.ViewportSize
+            local s = math.min(vp.X, vp.Y)
+            if s < 450 then ms.Scale = 0.62          -- HP kecil
+            elseif s < 650 then ms.Scale = 0.72      -- HP standar
+            elseif s < 900 then ms.Scale = 0.85      -- tablet
+            else ms.Scale = 1 end                    -- PC
+        end
+        recalc()
+        if cam then
+            connections[#connections + 1] =
+                cam:GetPropertyChangedSignal("ViewportSize"):Connect(recalc)
+        end
+    end
+
     local title = Instance.new("TextLabel")
     title.Size = UDim2.new(1, -75, 0, 32)
     title.Position = UDim2.fromOffset(10, 0)
     title.BackgroundTransparency = 1
-    title.Text = "GATA BILYARD ALAM"
+    title.Text = "GATAA BILYARD ALAM VC"
     title.TextColor3 = Color3.fromRGB(0, 255, 255)
-    title.TextSize = 14
+    title.TextSize = 13
     title.Font = Enum.Font.GothamBold
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.Parent = main
