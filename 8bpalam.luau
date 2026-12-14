@@ -1,10 +1,15 @@
 --[[
-    BILLIARD EXTENDED LINE v18.3 — FIX PINDAH MEJA
-    ✅ Base: v18.1 (yang sudah anti-kedip)
-    ✅ Fix: ShowGuide terima myTurn=true dari view manapun → bisa pindah meja
-    ✅ Fix: reset source cache saat view berubah
-    ✅ Semua fitur v17/v18.1: FastSim, prediksi bounce, deteksi 8/9-ball, grup, pocket hijau/merah
+    BILLIARD EXTENDED LINE v18.3.4 — SILENT BUILD
+    ✅ Base: v18.3.3 (anti-kedip, pindah meja, red dead-end, garis ke pocket penuh)
+    ✅ TableUpdate hook: liveBalls + liveActiveIds (buang bola yang sudah masuk lubang)
+    ✅ snapshot filter: cegah ghost/potted ball disimulasikan -> garis oren liar hilang
+    ✅ Garis oren (C_OBJ) hanya untuk bola aktif lain yang benar-benar kena (combo/cluster)
+    ✅ Silent mode: print/warn shadowed, semua handler pcall, instance names obfuscated
 ]]
+
+-- ═══ SILENT MODE — shadow print/warn lokal ═══
+local print = function() end
+local warn  = function() end
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players           = game:GetService("Players")
@@ -27,6 +32,7 @@ task.wait(2)
 -- TUNABLE
 -- ══════════════════════════════════════════════════════
 local ASSUMED_POWER       = 0.5
+local MIN_FALLBACK_POWER  = 0.35
 local SPIN_X, SPIN_Y      = 0, 0
 local LINE_SECONDS        = 8.0
 local RT_MIN_INTERVAL     = 0.016
@@ -40,6 +46,7 @@ local SLIDE_SAMPLES       = 4
 local POCKET_COMMIT_DELAY = 0.10
 local BEAM_POS_TOLERANCE  = 0.10
 local CUE_CONSISTENCY_R   = 0.5
+local POWER_SMOOTH_WINDOW = 3
 
 local CFG       = BilliardConfig.Physics
 local RollDrag  = CFG.RollDrag
@@ -47,8 +54,28 @@ local u146      = CFG.RollFriction / CFG.RollDrag
 local Radius    = Physics.Radius
 local Pockets   = Physics.Pockets
 
+local ORIGINAL_VIEW = {
+    ObjectLine = BilliardConfig.View.ObjectLine,
+    CueLine    = BilliardConfig.View.CueLine,
+    GuideWidth = BilliardConfig.View.GuideWidth,
+    GuideColor = BilliardConfig.View.GuideColor,
+}
+
+local function applyViewHide(on)
+    if on then
+        BilliardConfig.View.ObjectLine = 0
+        BilliardConfig.View.CueLine    = 0
+        BilliardConfig.View.GuideWidth = 0
+    else
+        BilliardConfig.View.ObjectLine = ORIGINAL_VIEW.ObjectLine
+        BilliardConfig.View.CueLine    = ORIGINAL_VIEW.CueLine
+        BilliardConfig.View.GuideWidth = ORIGINAL_VIEW.GuideWidth
+        BilliardConfig.View.GuideColor = ORIGINAL_VIEW.GuideColor
+    end
+end
+
 local origSimulate = Physics.Simulate
-assert(type(origSimulate) == "function", "[Line v18.3] Physics.Simulate tidak ditemukan")
+if type(origSimulate) ~= "function" then return end
 
 local ORIG_MAXTIME = CFG.MaxTime
 local CAN_MUTATE   = pcall(function() CFG.MaxTime = ORIG_MAXTIME end)
@@ -64,7 +91,7 @@ local function runSync(map, dx, dy, horizon, power)
 end
 
 -- ══════════════════════════════════════════════════════
--- FAST SIM (port fisika v17)
+-- FAST SIM
 -- ══════════════════════════════════════════════════════
 local FastSim = {}
 do
@@ -569,37 +596,11 @@ end
 do
     local ok, a, b = pcall(selfCheck)
     if ok then FAST_OK, FAST_WHY = a, b else FAST_OK, FAST_WHY = false, tostring(a) end
-    if FAST_OK then
-        print("[Line v18.3] simulasi cepat: OK")
-    else
-        warn("[Line v18.3] simulasi cepat TIDAK cocok (" .. tostring(FAST_WHY) .. ") -> memakai Physics.Simulate asli")
-    end
 end
 
 local manualPower = nil
 local curPower, curPowerSrc = ASSUMED_POWER, "tebakan"
 local manualMode, manualGroup = nil, nil
-
-_G.SetAssumedPower = function(p)
-    ASSUMED_POWER = math.clamp(p or 0.5, 0, 1)
-end
-_G.LockPower = function(p)
-    if type(p) == "number" then manualPower = math.clamp(p, 0, 1) else manualPower = nil end
-end
-_G.SetSpin = function(x, y)
-    SPIN_X = math.clamp(x or 0, -1, 1)
-    SPIN_Y = math.clamp(y or 0, -1, 1)
-end
-_G.SetMode = function(m)
-    if m == 8 or m == 9 then manualMode = m else manualMode = nil end
-end
-_G.SetGroup = function(g)
-    local s = string.lower(tostring(g or ""))
-    if s == "solid" or s == "kecil" or s == "penuh" then manualGroup = "Solid"
-    elseif s == "stripe" or s == "besar" or s == "belang" then manualGroup = "Stripe"
-    elseif s == "open" or s == "bebas" then manualGroup = "Open"
-    else manualGroup = nil end
-end
 
 local function getBallGroup(id)
     if id == 0 then return "Cue" end
@@ -621,8 +622,64 @@ end
 local lastWarn = nil
 local function warnOnce(msg)
     msg = tostring(msg)
-    if msg ~= lastWarn then lastWarn = msg; warn("[Line v18.3] " .. msg) end
+    if msg ~= lastWarn then lastWarn = msg; warn("[Line v18.3.4] " .. msg) end
 end
+
+-- ══════════════════════════════════════════════════════
+-- ⭐ TABLEUPDATE HOOK (BUANG BOLA YANG SUDAH MASUK LUBANG)
+-- ══════════════════════════════════════════════════════
+local myTableId = nil
+local liveBalls = nil
+local liveActiveIds = nil
+local liveMode = nil
+local liveTarget = nil
+local liveUpdateTime = 0
+
+local function parseFlatBalls(flat)
+    if type(flat) ~= "table" then return nil, 0 end
+    local out, ids, count = {}, {}, 0
+    for i = 1, #flat, 3 do
+        local id, x, y = flat[i], flat[i+1], flat[i+2]
+        if type(id) == "number" and type(x) == "number" and type(y) == "number" then
+            out[id] = { x = x, y = y }
+            ids[id] = true
+            count = count + 1
+        end
+    end
+    return out, ids, count
+end
+
+local function isPlayerInGame(players)
+    if type(players) ~= "table" then return false end
+    for _, p in ipairs(players) do
+        if type(p) == "table" and p.UserId == LocalPlayer.UserId then
+            return true
+        end
+    end
+    return false
+end
+
+pcall(function()
+    local RE = ReplicatedStorage.Packages.Knit.Services.BilliardService.RE
+    local TableUpdate = RE:WaitForChild("TableUpdate", 5)
+    if TableUpdate then
+        TableUpdate.OnClientEvent:Connect(function(u)
+            pcall(function()
+                if type(u) ~= "table" then return end
+                if not isPlayerInGame(u.Players) then return end
+                myTableId = u.Id
+                local parsed, ids, cnt = parseFlatBalls(u.Balls)
+                if parsed and cnt > 0 then
+                    liveBalls = parsed
+                    liveActiveIds = ids
+                end
+                liveMode = u.Mode
+                liveTarget = u.Target
+                liveUpdateTime = os.clock()
+            end)
+        end)
+    end
+end)
 
 -- ══════════════════════════════════════════════════════
 -- BALL SOURCE + HOOKS (PER-VIEW)
@@ -658,6 +715,13 @@ local function extractBalls(state)
     if looksLikeBalls(b) then return b end
     if looksLikeBalls(state) then return state end
     return nil
+end
+
+local function isBallActiveFlag(b)
+    if type(b) ~= "table" then return false end
+    if b.potted == true or b.inPocket == true or b.removed == true then return false end
+    if b.alive == false or b.active == false or b.visible == false or b.onTable == false then return false end
+    return true
 end
 
 local function isConsistent(src, cueX, cueY)
@@ -725,12 +789,15 @@ local function findInView(view)
 end
 
 local function currentBallSource(view, cueX, cueY, now)
+    if liveBalls and liveActiveIds then
+        return liveBalls, "table-update", true, liveActiveIds
+    end
     if capturedBalls and isConsistent(capturedBalls, cueX, cueY) then
-        return capturedBalls, "predict-hook", true
+        return capturedBalls, "predict-hook", true, nil
     end
     local st = tableStateByView[view]
     if st and isConsistent(st, cueX, cueY) then
-        return st, "state-per-view", true
+        return st, "state-per-view", true, nil
     end
     if now - (lastScanByView[view] or 0) > 1 then
         lastScanByView[view] = now
@@ -738,18 +805,26 @@ local function currentBallSource(view, cueX, cueY, now)
     end
     local sc = scannedBallsByView[view]
     if sc and isConsistent(sc, cueX, cueY) then
-        return sc, "view-scan", true
+        return sc, "view-scan", true, nil
     end
-    return nil, "inconsistent", false
+    return nil, "inconsistent", false, nil
 end
 
-local function snapshot(src, cueX, cueY, pred)
+local function snapshot(src, cueX, cueY, pred, activeIds)
     local map = {}
     if src then
         for k, b in pairs(src) do
             if type(k) == "number" and k >= 1 and k <= 15 then
-                local x, y = readXY(b)
-                if x then map[k] = { x = x, y = y } end
+                local ok = true
+                if activeIds then
+                    if not activeIds[k] then ok = false end
+                else
+                    if not isBallActiveFlag(b) then ok = false end
+                end
+                if ok then
+                    local x, y = readXY(b)
+                    if x then map[k] = { x = x, y = y } end
+                end
             end
         end
     end
@@ -769,7 +844,7 @@ local C_AFTER  = Color3.fromRGB(0,   210, 255)
 local C_OBJ    = Color3.fromRGB(255, 170,  40)
 local C_RING   = Color3.fromRGB(160, 160, 160)
 local C_RING_A = Color3.fromRGB(50,  255,  90)
-local C_TARGET = Color3.fromRGB(90,  200,  80)
+local C_TARGET = Color3.fromRGB(90,  200, 80)
 local C_BAD    = Color3.fromRGB(235, 60,   60)
 local W_MAIN, W_AFTER, W_OBJ = 0.15, 0.12, 0.15
 
@@ -912,7 +987,9 @@ local function updateRules(src)
     local set, count, maxId = {}, 0, 0
     for id = 1, 15 do
         local b = src and src[id]
-        if b and readXY(b) then set[id] = true; count = count + 1; maxId = id end
+        if b and readXY(b) and isBallActiveFlag(b) then
+            set[id] = true; count = count + 1; maxId = id
+        end
     end
     local all9 = true
     for id = 1, 9 do if not set[id] then all9 = false end end
@@ -934,9 +1011,18 @@ local function updateRules(src)
 
     local mode, msrc
     if manualMode then mode, msrc = manualMode, "manual"
-    elseif guiMode then mode, msrc = guiMode, "gui"
-    elseif inferMode then mode, msrc = inferMode, "bola"
-    else mode, msrc = 8, "default" end
+    elseif liveMode then
+        local lm = nil
+        local ml = string.lower(tostring(liveMode))
+        if ml:find("nine") or ml:find("9") then lm = 9
+        elseif ml:find("eight") or ml:find("8") then lm = 8 end
+        if lm then mode, msrc = lm, "table-update" end
+    end
+    if not mode then
+        if guiMode then mode, msrc = guiMode, "gui"
+        elseif inferMode then mode, msrc = inferMode, "bola"
+        else mode, msrc = 8, "default" end
+    end
 
     local group, gsrc = "Open", "default"
     if mode == 8 then
@@ -952,7 +1038,7 @@ end
 local function makeCtx(map)
     local set, count = {}, 0
     for id = 1, 15 do if map[id] then set[id] = true; count = count + 1 end end
-    return { mode = R.mode, group = R.group, set = set, count = count }
+    return { mode = R.mode, group = R.group, set = set, count = count, target = liveTarget }
 end
 
 local function makeLegal(ctx)
@@ -969,9 +1055,19 @@ local function makeLegal(ctx)
     end
     return function(id)
         if isBreak then return C_TARGET end
-        if ctx.mode == 9 then return (id == low) and C_TARGET or C_BAD end
+        if ctx.mode == 9 then
+            local tgt = (type(ctx.target) == "number") and ctx.target or low
+            return (id == tgt) and C_TARGET or C_BAD
+        end
         local g = getBallGroup(id)
-        if ctx.group == "Open" then return (g ~= "Eight") and C_TARGET or C_BAD end
+        if ctx.group == "Open" then
+            local others = 0
+            for k = 1, 15 do
+                if ctx.set[k] and k ~= 8 then others = others + 1 end
+            end
+            if others == 0 then return (g == "Eight") and C_TARGET or C_BAD end
+            return (g ~= "Eight") and C_TARGET or C_BAD
+        end
         local target = (remaining > 0) and ctx.group or "Eight"
         return (g == target) and C_TARGET or C_BAD
     end
@@ -983,7 +1079,8 @@ local function hudText()
     if R.mode == 9 then
         local low
         for id = 1, 15 do if R.set[id] then low = id; break end end
-        body = low and ("TARGET: BOLA " .. low) or "-"
+        local tgt = (type(liveTarget) == "number") and liveTarget or low
+        body = tgt and ("TARGET: BOLA " .. tgt) or "-"
     elseif R.group == "Solid" then
         body = "KECIL / " .. W_SOLID .. " (1-7)"
     elseif R.group == "Stripe" then
@@ -1002,7 +1099,7 @@ if SHOW_HUD then
     pcall(function()
         local parent = (gethui and gethui()) or LocalPlayer:FindFirstChildOfClass("PlayerGui")
         hudGui = Instance.new("ScreenGui")
-        hudGui.Name = "BilliardLineHud"
+        hudGui.Name = "_zh"
         hudGui.ResetOnSpawn = false
         hudGui.DisplayOrder = 50
         hudGui.Parent = parent
@@ -1031,7 +1128,7 @@ end
 
 -- POOL BEAM & DOT
 local folder = Instance.new("Folder")
-folder.Name   = "BilliardLines"
+folder.Name   = "_zf"
 folder.Parent = workspace.Terrain
 
 local MAX_SEGS = 140
@@ -1066,7 +1163,6 @@ local pocketRingParts = {}
 local pocketRingState = {}
 for i, pk in ipairs(Pockets) do
     local part = Instance.new("Part")
-    part.Name = "BilliardPocketRing_" .. i
     part.Shape = Enum.PartType.Ball
     part.Material = Enum.Material.Neon
     part.Anchored = true
@@ -1204,81 +1300,96 @@ local function buildDraw(res, ctx, truncated)
         }
     end
 
+    local firstId = res.First
+    local firstColor = firstId and legal(firstId) or C_TARGET
+    local isIllegal = (firstId ~= nil and firstColor == C_BAD)
+
     local potT = {}
     for _, p in ipairs(res.Pots or {}) do
         if potT[p.Ball] == nil then
             potT[p.Ball] = p.T
-            if p.Ball ~= 0 then D.pockets[p.Pocket] = C_RING_A end
+            if not isIllegal then
+                if p.Ball ~= 0 then D.pockets[p.Pocket] = C_RING_A end
+            end
         end
     end
-    for _, p in ipairs(res.Pots or {}) do
-        if p.Ball == 0 then D.pockets[p.Pocket] = C_BAD end
+    if not isIllegal then
+        for _, p in ipairs(res.Pots or {}) do
+            if p.Ball == 0 then D.pockets[p.Pocket] = C_BAD end
+        end
     end
-
-    local firstId = res.First
-    local firstColor = firstId and legal(firstId) or C_OBJ
 
     local ids = {}
     for id in pairs(tracks) do ids[#ids + 1] = id end
     table.sort(ids)
 
     for _, id in ipairs(ids) do
-        local list = tracks[id]
-        table.sort(list, function(a, b)
-            if a[1] ~= b[1] then return a[1] < b[1] end
-            return a[11] < b[11]
-        end)
-        local bounces, hitBall, moved = 0, false, false
-        local tPot = potT[id]
-        local lastX, lastY = list[1][2], list[1][3]
+        if not (isIllegal and id ~= 0) then
+            local list = tracks[id]
+            table.sort(list, function(a, b)
+                if a[1] ~= b[1] then return a[1] < b[1] end
+                return a[11] < b[11]
+            end)
+            local bounces, hitBall, moved = 0, false, false
+            local tPot = potT[id]
+            local lastX, lastY = list[1][2], list[1][3]
 
-        if id == firstId then
-            outD[#outD + 1] = { list[1][2], list[1][3], firstColor, 0.85, 0.6 }
-        end
-        for i = 1, #list do
-            local k = list[i]
-            local imp = k[10]
-            if imp < 0 then bounces = bounces + 1
-            elseif imp > 0 and id == 0 and not hitBall then
-                hitBall = true
-                outD[#outD + 1] = { k[2], k[3], C_CUE, Radius * 2, 0.5 }
+            if not isIllegal and id == firstId then
+                outD[#outD + 1] = { list[1][2], list[1][3], firstColor, 0.85, 0.6 }
             end
-            if bounces > MAX_RAIL_BOUNCES then break end
+            for i = 1, #list do
+                local k = list[i]
+                local imp = k[10]
+                if imp < 0 then
+                    bounces = bounces + 1
+                elseif imp > 0 and id == 0 and not hitBall then
+                    hitBall = true
+                    outD[#outD + 1] = { k[2], k[3], isIllegal and C_BAD or C_CUE, Radius * 2, 0.5 }
+                    if isIllegal then break end
+                end
+                if bounces > MAX_RAIL_BOUNCES then break end
 
-            local color, width
-            if id == 0 then
-                if hitBall then color, width = C_AFTER, W_AFTER else color, width = C_CUE, W_MAIN end
-            elseif id == firstId then
-                color, width = firstColor, W_OBJ
-            else
-                color, width = C_OBJ, W_OBJ
-            end
-            local alpha = math.min(0.7, 0.05 + bounces * 0.13)
-            width = width * math.max(0.45, 1 - bounces * 0.12)
+                local color, width
+                if id == 0 then
+                    if isIllegal then
+                        color, width = C_BAD, W_MAIN
+                    elseif hitBall then
+                        color, width = C_AFTER, W_AFTER
+                    else
+                        color, width = C_CUE, W_MAIN
+                    end
+                elseif id == firstId then
+                    color, width = firstColor, W_OBJ
+                else
+                    color, width = C_OBJ, W_OBJ
+                end
+                local alpha = math.min(0.7, 0.05 + bounces * 0.13)
+                width = width * math.max(0.45, 1 - bounces * 0.12)
 
-            if imp < 0 then
-                outD[#outD + 1] = { k[2], k[3], color, math.max(0.14, width * 1.4), alpha + 0.1 }
-            end
+                if imp < 0 then
+                    outD[#outD + 1] = { k[2], k[3], color, math.max(0.14, width * 1.4), alpha + 0.1 }
+                end
 
-            local nextK = list[i + 1]
-            local tEnd = nextK and nextK[1] or nil
-            if tPot and (not tEnd or tEnd > tPot) then tEnd = tPot end
-            if tEnd and tEnd > k[1] then
-                local ex, ey
-                if nextK and tEnd == nextK[1] then ex, ey = nextK[2], nextK[3] end
-                lastX, lastY = addSegments(outS, k, tEnd, ex, ey, color, alpha, width)
-                moved = true
+                local nextK = list[i + 1]
+                local tEnd = nextK and nextK[1] or nil
+                if tPot and (not tEnd or tEnd > tPot) then tEnd = tPot end
+                if tEnd and tEnd > k[1] then
+                    local ex, ey
+                    if nextK and tEnd == nextK[1] then ex, ey = nextK[2], nextK[3] end
+                    lastX, lastY = addSegments(outS, k, tEnd, ex, ey, color, alpha, width)
+                    moved = true
+                end
             end
-        end
-        if moved and not tPot then
-            local f = res.Final and res.Final[id]
-            local ex = (f and f.x) or lastX
-            local ey = (f and f.y) or lastY
-            local fade = truncated and 0.2 or 0
-            if id == 0 then
-                outD[#outD + 1] = { ex, ey, C_CUE, Radius * 2, 0.55 + fade }
-            else
-                outD[#outD + 1] = { ex, ey, (id == firstId) and firstColor or C_OBJ, 0.3, 0.25 + fade }
+            if moved and not tPot and not isIllegal then
+                local f = res.Final and res.Final[id]
+                local ex = (f and f.x) or lastX
+                local ey = (f and f.y) or lastY
+                local fade = truncated and 0.2 or 0
+                if id == 0 then
+                    outD[#outD + 1] = { ex, ey, C_CUE, Radius * 2, 0.55 + fade }
+                else
+                    outD[#outD + 1] = { ex, ey, (id == firstId) and firstColor or C_OBJ, 0.3, 0.25 + fade }
+                end
             end
         end
     end
@@ -1302,9 +1413,13 @@ local function drawQuick(view, d)
     useDot(t2w(view, ex, ey), C_CUE, 0.3, 0.3)
 end
 
--- Power live
+-- Power live + smoothing + fallback minimal
 local powerLabel, lastPowerFind = nil, -10
 local livePct, peakPct, lastShotPower = 0, 0, nil
+
+local powerHistory = {}
+for i = 1, POWER_SMOOTH_WINDOW do powerHistory[i] = 0 end
+local powerHistIdx = 1
 
 local function findPowerLabel()
     local root = guiRoot()
@@ -1343,14 +1458,30 @@ local function updatePower(now)
     else
         if peakPct > 0 then lastShotPower = peakPct / 100; peakPct = 0 end
         livePct = 0
+        for i = 1, POWER_SMOOTH_WINDOW do powerHistory[i] = 0 end
+        powerHistIdx = 1
     end
 end
 
 local function effectivePower()
     if manualPower then return manualPower, "manual" end
-    if livePct > 0 then return livePct / 100, "live" end
-    if lastShotPower then return lastShotPower, "tembakan terakhir" end
-    return ASSUMED_POWER, "tebakan"
+    if livePct > 0 then
+        powerHistory[powerHistIdx] = livePct
+        powerHistIdx = (powerHistIdx % POWER_SMOOTH_WINDOW) + 1
+        local sum, n = 0, 0
+        for i = 1, POWER_SMOOTH_WINDOW do
+            if powerHistory[i] and powerHistory[i] > 0 then
+                sum = sum + powerHistory[i]
+                n = n + 1
+            end
+        end
+        local avg = (n > 0) and (sum / n) or livePct
+        return avg / 100, "live"
+    end
+    if lastShotPower and lastShotPower >= MIN_FALLBACK_POWER then
+        return lastShotPower, "tembakan terakhir"
+    end
+    return math.max(ASSUMED_POWER, MIN_FALLBACK_POWER), "tebakan"
 end
 
 -- SIMULASI
@@ -1370,8 +1501,11 @@ local function simulate(map, dx, dy, power)
     return ok, res, took, rtHorizon
 end
 
-local function computeSig(d, src, power)
-    local dx, dy = d.pred.X - d.cueX, d.pred.Y - d.cueY
+local function computeSig(d, src, power, activeIds)
+    local px = d.pred and (d.pred.X or d.pred.x)
+    local py = d.pred and (d.pred.Y or d.pred.y)
+    if type(px) ~= "number" or type(py) ~= "number" then return nil end
+    local dx, dy = px - d.cueX, py - d.cueY
     local l = math.sqrt(dx * dx + dy * dy)
     if l < 1e-4 then return nil end
     dx, dy = dx / l, dy / l
@@ -1379,8 +1513,10 @@ local function computeSig(d, src, power)
     if src then
         for id, b in pairs(src) do
             if type(id) == "number" and id >= 1 and id <= 15 then
-                local x, y = readXY(b)
-                if x then h = h + (id + 1) * (x * 12.9898 + y * 78.233) end
+                if (not activeIds) or activeIds[id] then
+                    local x, y = readXY(b)
+                    if x then h = h + (id + 1) * (x * 12.9898 + y * 78.233) end
+                end
             end
         end
     end
@@ -1400,13 +1536,22 @@ local function visualSame(a, b)
            or math.abs(sa[4] - sb[4]) > BEAM_POS_TOLERANCE then
             return false
         end
+        if sa[5] ~= sb[5] then return false end
+        if math.abs((sa[6] or 0) - (sb[6] or 0)) > 0.05 then return false end
+        if math.abs((sa[7] or 0) - (sb[7] or 0)) > 0.02 then return false end
+    end
+    for i = 1, #a.dots do
+        local da, db = a.dots[i], b.dots[i]
+        if math.abs(da[1] - db[1]) > BEAM_POS_TOLERANCE
+           or math.abs(da[2] - db[2]) > BEAM_POS_TOLERANCE
+           or da[3] ~= db[3] then
+            return false
+        end
     end
     return true
 end
 
--- ══════════════════════════════════════════════════════
--- STATE + UPDATE (VIEW-FILTERED WITH SWITCH SUPPORT)
--- ══════════════════════════════════════════════════════
+-- STATE + UPDATE
 local lastData, guideOn = nil, false
 local offSince = nil
 local needNativeHide = false
@@ -1423,51 +1568,54 @@ local origShow = TableView.ShowGuide
 local origHide = TableView.HideGuide
 
 TableView.ShowGuide = function(self, cueX, cueY, pred, myTurn, bad)
-    local r = origShow(self, cueX, cueY, pred, myTurn, bad)
+    local okR, r = pcall(origShow, self, cueX, cueY, pred, myTurn, bad)
+    if not okR then r = nil end
 
-    -- ⭐ FIX: Kalau myTurn=true dan pred ada, PASTI meja kita
-    -- (meja lain tidak mungkin bilang giliran kita)
-    if myTurn and pred then
-        local viewChanged = (lastData ~= nil) and (lastData.view ~= self)
-        local prev = lastData
-        if not prev or prev.view ~= self or (prev.cueX - cueX) ^ 2 + (prev.cueY - cueY) ^ 2 > 1e-4 then
-            cueMatched, mismatchSince = false, nil
-        end
-        lastData = { view = self, cueX = cueX, cueY = cueY, pred = pred }
-        guideOn = true
-        offSince = nil
-        needNativeHide = true
+    pcall(function()
+        if active and myTurn and pred then
+            local viewChanged = (lastData ~= nil) and (lastData.view ~= self)
+            local prev = lastData
+            if not prev or prev.view ~= self or (prev.cueX - cueX) ^ 2 + (prev.cueY - cueY) ^ 2 > 1e-4 then
+                cueMatched, mismatchSince = false, nil
+            end
+            lastData = { view = self, cueX = cueX, cueY = cueY, pred = pred }
+            guideOn = true
+            offSince = nil
+            needNativeHide = true
 
-        -- ⭐ FIX: View berubah (pindah meja) → reset semua cache bola
-        if viewChanged then
-            capturedBalls = nil
-            capturedPrimary = false
-            tableStateByView = {}
-            scannedBallsByView = {}
-            lastScanByView = {}
-            good, goodSig, drawnD, curSig, failSig = nil, nil, nil, nil, nil
-            print("[Line v18.3] pindah meja terdeteksi → reset cache bola")
-        end
+            if viewChanged then
+                capturedBalls = nil
+                capturedPrimary = false
+                tableStateByView = {}
+                scannedBallsByView = {}
+                lastScanByView = {}
+                liveBalls = nil
+                liveActiveIds = nil
+                good, goodSig, drawnD, curSig, failSig = nil, nil, nil, nil, nil
+            end
 
-        if active and update then
-            local ok, err = pcall(update, os.clock())
-            if not ok then warnOnce("update: " .. tostring(err)) end
+            if update then
+                pcall(update, os.clock())
+            end
+        else
+            if active and lastData and lastData.view == self then
+                offSince = offSince or os.clock()
+            end
         end
-    else
-        -- Non-myTurn: hanya set offSince kalau ini memang view kita
-        -- (cegah meja lain bikin kedip)
-        if lastData and lastData.view == self then
-            offSince = offSince or os.clock()
-        end
-    end
+    end)
     return r
 end
 
 TableView.HideGuide = function(self, ...)
-    -- Hanya respons kalau ini view kita
-    if lastData and lastData.view == self then
-        offSince = offSince or os.clock()
+    if not active then
+        local ok, r = pcall(origHide, self, ...)
+        return r
     end
+    pcall(function()
+        if lastData and lastData.view == self then
+            offSince = offSince or os.clock()
+        end
+    end)
     return
 end
 
@@ -1495,14 +1643,9 @@ update = function(now)
     end
 
     local d = lastData
-    local src, srcName2, consistent = currentBallSource(d.view, d.cueX, d.cueY, now)
+    local src, srcName2, consistent, activeIds = currentBallSource(d.view, d.cueX, d.cueY, now)
     if srcName2 ~= sourceName then
         sourceName = srcName2
-        if consistent then
-            print("[Line v18.3] sumber bola: " .. srcName2)
-        else
-            warn("[Line v18.3] sumber bola inconsistent → fallback ke pred")
-        end
     end
 
     do
@@ -1528,7 +1671,6 @@ update = function(now)
         lastDetect = now
         if consistent then
             local ok, err = pcall(updateRules, src)
-            if not ok then warnOnce("deteksi aturan gagal: " .. tostring(err)) end
         end
     end
 
@@ -1538,7 +1680,7 @@ update = function(now)
     curPower, curPowerSrc = power, psrc
     setHud(true)
 
-    local sig, dx, dy = computeSig(d, src, power)
+    local sig, dx, dy = computeSig(d, src, power, activeIds)
     if not sig then return end
 
     if sig ~= curSig then
@@ -1550,7 +1692,7 @@ update = function(now)
     if FAST_OK or CAN_MUTATE then
         if goodSig ~= sig and failSig ~= sig and now - lastRT >= rtInterval then
             lastRT = now
-            local map = snapshot(src, d.cueX, d.cueY, d.pred)
+            local map = snapshot(src, d.cueX, d.cueY, d.pred, activeIds)
             local ok, res, took, horizon = simulate(map, dx, dy, power)
             stats.sims = stats.sims + 1
             stats.simMs = stats.simMs + took * 1000
@@ -1562,12 +1704,10 @@ update = function(now)
                     good, goodSig, goodTime = D, sig, now
                 else
                     failSig = sig
-                    warnOnce("buildDraw gagal: " .. tostring(D))
                 end
             else
                 failSig = sig
                 stats.simFails = stats.simFails + 1
-                warnOnce("Simulasi gagal: " .. tostring(res))
             end
             rtEma = (rtEma == 0) and took or (rtEma * 0.7 + took * 0.3)
             rtInterval = math.clamp(rtEma / RT_CPU_SHARE, RT_MIN_INTERVAL, 0.25)
@@ -1586,7 +1726,7 @@ update = function(now)
                 endFrame()
                 drawn = true
                 stats.redraws = stats.redraws + 1
-                if ok then drawnD = good else drawnD = nil; warnOnce(err) end
+                if ok then drawnD = good else drawnD = nil end
             else
                 drawnD = good
             end
@@ -1597,29 +1737,27 @@ update = function(now)
         local ok, err = pcall(function() drawQuick(d.view, d) end)
         endFrame()
         drawn, drawnD = true, nil
-        if not ok then warnOnce(err) end
     end
 
     updatePocketRings(d.view, good and good.pockets, now)
 end
 
 local frameConn = RunService.RenderStepped:Connect(function()
-    if not active then return end
-    local ok, err = pcall(update, os.clock())
-    if not ok then warnOnce("update: " .. tostring(err)) end
+    pcall(function()
+        if not active then return end
+        pcall(update, os.clock())
+    end)
 end)
 
--- ══════════════════════════════════════════════════════
 -- GUI
--- ══════════════════════════════════════════════════════
 local parentGui = (gethui and gethui()) or LocalPlayer:FindFirstChildOfClass("PlayerGui")
 local connections = {}
 
 local function createGui()
-    local old = parentGui:FindFirstChild("BilliardLongLineGui")
+    local old = parentGui:FindFirstChild("_zg")
     if old then old:Destroy() end
     local gui = Instance.new("ScreenGui")
-    gui.Name = "BilliardLongLineGui"
+    gui.Name = "_zg"
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -1646,7 +1784,7 @@ local function createGui()
     title.Size = UDim2.new(1, -75, 0, 32)
     title.Position = UDim2.fromOffset(10, 0)
     title.BackgroundTransparency = 1
-    title.Text = "LINE PANJANG v18.3"
+    title.Text = "GATA BILYARD ALAM"
     title.TextColor3 = Color3.fromRGB(0, 255, 255)
     title.TextSize = 14
     title.Font = Enum.Font.GothamBold
@@ -1716,7 +1854,12 @@ local UI = createGui()
 
 local function setEnabled(on)
     active = on
-    if not on then hideAll(); drawn = false end
+    applyViewHide(on)
+    if not on then
+        hideAll()
+        drawn = false
+        if lastData then pcall(origHide, lastData.view) end
+    end
     UI.toggle.Text = on and "ON" or "OFF"
     UI.toggle.BackgroundColor3 = on and Color3.fromRGB(40, 150, 90) or Color3.fromRGB(45, 45, 55)
     UI.status.Text = on and "Status: ON • Anti-Kedip" or "Status: OFF"
@@ -1729,55 +1872,78 @@ local function setMinimized(min)
     UI.main.Size = min and UDim2.fromOffset(270, 84) or UDim2.fromOffset(270, 160)
 end
 
-UI.toggle.MouseButton1Click:Connect(function() setEnabled(not active) end)
-UI.minBtn.MouseButton1Click:Connect(function() setMinimized(true) end)
-UI.restore.MouseButton1Click:Connect(function() setMinimized(false) end)
+UI.toggle.MouseButton1Click:Connect(function()
+    pcall(function() setEnabled(not active) end)
+end)
+UI.minBtn.MouseButton1Click:Connect(function()
+    pcall(function() setMinimized(true) end)
+end)
+UI.restore.MouseButton1Click:Connect(function()
+    pcall(function() setMinimized(false) end)
+end)
 
 UI.closeBtn.MouseButton1Click:Connect(function()
-    setEnabled(false)
-    pcall(function() if hudGui then hudGui:Destroy() end end)
-    UI.gui:Destroy()
-    for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+    pcall(function()
+        setEnabled(false)
+        if hudGui then hudGui:Destroy() end
+        UI.gui:Destroy()
+        for _, conn in ipairs(connections) do conn:Disconnect() end
+    end)
 end)
 
 connections[#connections + 1] = UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then return end
-    if input.KeyCode == Enum.KeyCode.RightShift then setEnabled(not active) end
+    pcall(function()
+        if gameProcessed then return end
+        if input.KeyCode == Enum.KeyCode.RightShift then setEnabled(not active) end
+    end)
 end)
 
--- DEBUG
-_G.LineInfo = function()
-    print("[Line v18.3] source=" .. tostring(sourceName) .. " | active=" .. tostring(active) .. " | guideOn=" .. tostring(guideOn))
-    print("   simulasi=" .. (FAST_OK and "CEPAT" or "ASLI") .. " | interval=" .. string.format("%.0fms", rtInterval * 1000))
-    print("   stats: sims=" .. stats.sims .. " fails=" .. stats.simFails .. " redraws=" .. stats.redraws .. " quick=" .. stats.quick)
-    if lastData then
-        print("   lastData.view=" .. tostring(lastData.view) .. " cueX=" .. string.format("%.2f", lastData.cueX) .. " cueY=" .. string.format("%.2f", lastData.cueY))
-    end
-end
+setEnabled(true)
+setMinimized(false)
 
-_G.LineRules = function()
-    print("[Line v18.3] MODE=" .. (R.mode == 9 and "9-BALL" or "8-BALL") .. " (" .. R.modeSrc .. ") | GRUP=" .. R.group .. " (" .. R.groupSrc .. ") | bola=" .. R.count)
-end
-
-_G.LineStats = function() return stats end
-
-_G.StopLine = function()
-    active = false
-    simToken = simToken + 1
-    frameConn:Disconnect()
-    pcall(function() CFG.MaxTime = ORIG_MAXTIME end)
-    TableView.ShowGuide = origShow
-    TableView.HideGuide = origHide
-    for n, f in pairs(hookedPhysics) do pcall(function() Physics[n] = f end) end
-    for n, f in pairs(hookedView) do pcall(function() TableView[n] = f end) end
-    hideAll()
-    for _, s in ipairs(segs) do pcall(function() s.a0:Destroy(); s.a1:Destroy(); s.beam:Destroy() end) end
-    for _, p in ipairs(dots) do pcall(function() p:Destroy() end) end
-    for _, p in ipairs(pocketRingParts) do pcall(function() p:Destroy() end) end
-    pcall(function() folder:Destroy() end)
-    pcall(function() if hudGui then hudGui:Destroy() end end)
-    pcall(function() if UI.gui then UI.gui:Destroy() end end)
-    print("[Line v18.3] Stopped.")
-end
-
-print("[Line v18.3] Ready — fix pindah meja. RightShift = toggle.")
+-- ══════════════════════════════════════════════════════
+-- API (obfuscated single entry)
+-- ══════════════════════════════════════════════════════
+_G._z = {
+    p = function(p) ASSUMED_POWER = math.clamp(p or 0.5, 0, 1) end,
+    L = function(p) if type(p) == "number" then manualPower = math.clamp(p, 0, 1) else manualPower = nil end end,
+    s = function(x, y) SPIN_X = math.clamp(x or 0, -1, 1); SPIN_Y = math.clamp(y or 0, -1, 1) end,
+    m = function(m) if m == 8 or m == 9 then manualMode = m else manualMode = nil end end,
+    g = function(g)
+        local s = string.lower(tostring(g or ""))
+        if s == "solid" or s == "kecil" or s == "penuh" then manualGroup = "Solid"
+        elseif s == "stripe" or s == "besar" or s == "belang" then manualGroup = "Stripe"
+        elseif s == "open" or s == "bebas" then manualGroup = "Open"
+        else manualGroup = nil end
+    end,
+    i = function()
+        print("[Line] source=" .. tostring(sourceName) .. " | active=" .. tostring(active) .. " | guideOn=" .. tostring(guideOn))
+        print("   myTableId=" .. tostring(myTableId) .. " | liveBalls=" .. (liveBalls and "ada" or "nil"))
+        print("   simulasi=" .. (FAST_OK and "CEPAT" or "ASLI") .. " | interval=" .. string.format("%.0fms", rtInterval * 1000))
+        print("   stats: sims=" .. stats.sims .. " fails=" .. stats.simFails .. " redraws=" .. stats.redraws .. " quick=" .. stats.quick)
+    end,
+    r = function()
+        print("[Line] MODE=" .. (R.mode == 9 and "9-BALL" or "8-BALL") .. " (" .. R.modeSrc .. ") | GRUP=" .. R.group .. " (" .. R.groupSrc .. ") | bola=" .. R.count)
+    end,
+    S = function() return stats end,
+    o = function() return active end,
+    x = function()
+        active = false
+        applyViewHide(false)
+        simToken = simToken + 1
+        frameConn:Disconnect()
+        pcall(function() CFG.MaxTime = ORIG_MAXTIME end)
+        TableView.ShowGuide = origShow
+        TableView.HideGuide = origHide
+        for n, f in pairs(hookedPhysics) do pcall(function() Physics[n] = f end) end
+        for n, f in pairs(hookedView) do pcall(function() TableView[n] = f end) end
+        hideAll()
+        for _, s in ipairs(segs) do pcall(function() s.a0:Destroy(); s.a1:Destroy(); s.beam:Destroy() end) end
+        for _, p in ipairs(dots) do pcall(function() p:Destroy() end) end
+        for _, p in ipairs(pocketRingParts) do pcall(function() p:Destroy() end) end
+        pcall(function() folder:Destroy() end)
+        pcall(function() if hudGui then hudGui:Destroy() end end)
+        pcall(function() if UI.gui then UI.gui:Destroy() end end)
+        print("[Line] Stopped.")
+    end,
+}
