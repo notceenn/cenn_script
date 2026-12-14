@@ -1,27 +1,27 @@
 --[[
-    BILLIARD EXTENDED LINE v17.0  —  ANTI-KEDIP + AUTO DETEKSI MODE & GRUP
+    BILLIARD EXTENDED LINE v17  —  SIMULASI PERSIS GAME, ANTI-KEDIP, POWER LIVE
 
-    ✅ ANTI-KEDIP (prioritas utama)
-       • Garis lama TETAP tampil sampai garis baru siap (tidak pernah diganti garis pendek)
-       • Panjang garis KONSTAN (LINE_SECONDS), tidak naik-turun mengikuti beban CPU
-       • Gambar ulang hanya saat hasil simulasi berubah (bukan tiap frame)
-       • Semua pemicu "sembunyi" (HideGuide / giliran lawan) pakai toleransi 0.25 dtk
-       • Laju simulasi menyesuaikan CPU (interval), bukan panjang garis
-    ✅ Deteksi mode 8-BALL / 9-BALL  (teks GUI game -> susunan bola di meja)
-    ✅ Deteksi grup kamu: KECIL/PENUH (1-7) atau BESAR/BELANG (9-15)
+    ✅ Prediksi memakai fisika game yang sama (port Physics.Simulate yang DIVALIDASI saat
+       startup terhadap Physics.Simulate asli; hasil identik). 2x lebih ringan, jadi dihitung
+       SETIAP frame, di frame yang sama dengan garis bawaan game -> tidak tertinggal.
+    ✅ POWER LIVE: dibaca dari label persen di bar TEMBAK. Saat kamu menarik/menahan power,
+       garis berubah mengikuti power sebenarnya (pantulan 2-3x jadi sesuai). Saat power 0,
+       dipakai power tembakan TERAKHIR kamu (auto-kalibrasi).
+    ✅ ANTI-KEDIP: garis lama tetap tampil sampai garis baru siap, urutan beam stabil, panjang
+       prediksi konstan, gambar ulang hanya saat hasil berubah, semua sinyal "sembunyi" diberi
+       toleransi, sumber posisi bola tidak berpindah-pindah.
+    ✅ Deteksi mode 8-BALL / 9-BALL dan grup KECIL (penuh 1-7) / BESAR (belang 9-15)
     ✅ Warna bola pertama yang kena:  HIJAU = sah,  MERAH = pelanggaran
-         8-ball : sesuai grup (meja bebas: semua kecuali bola 8; sisa grup habis -> bola 8)
-         9-ball : harus bola bernomor terendah di meja
-    ✅ Label kecil di layar menampilkan hasil deteksi
 
     ⚙️ KONTROL
-       _G.SetAssumedPower(0.5)        -- tebakan power 0..1
+       _G.SetAssumedPower(0.5)        -- power cadangan bila power live & tembakan terakhir belum ada
+       _G.LockPower(0.7) / (nil)      -- kunci power tetap / lepas (auto)
        _G.SetSpin(0, 0)               -- x sisi, y (+follow / -draw)
        _G.SetMode(8) / (9) / (nil)    -- paksa mode, nil = auto
        _G.SetGroup("kecil"|"besar"|"bebas"|nil)  -- paksa grup, nil = auto
-       _G.LineRules()  -- hasil deteksi + sumbernya
-       _G.LineGui()    -- daftar teks GUI game (kirim ke saya kalau deteksi meleset)
-       _G.LineInfo()   -- sumber posisi bola & status
+       _G.LineRules()  -- hasil deteksi mode/grup + sumbernya
+       _G.LineGui()    -- teks GUI game (kirim ke saya kalau deteksi meleset)
+       _G.LineInfo()   -- status simulasi, power, sumber posisi bola
        _G.StopLine()
 ]]
 
@@ -44,13 +44,13 @@ task.wait(2)
 -- ══════════════════════════════════════════════════════
 -- ⚙️  TUNABLE
 -- ══════════════════════════════════════════════════════
-local ASSUMED_POWER    = 0.5   -- tebakan power (0..1)
-local SPIN_X, SPIN_Y   = 0, 0  -- tebakan spin (-1..1)
-local LINE_SECONDS     = 3.0   -- panjang prediksi (detik gerak bola) — KONSTAN
-local RT_MIN_INTERVAL  = 0.016 -- simulasi realtime paling cepat tiap frame
+local ASSUMED_POWER    = 0.5   -- power cadangan (0..1) bila power live & tembakan terakhir belum diketahui
+local SPIN_X, SPIN_Y   = 0, 0  -- spin (-1..1), tidak terbaca otomatis -> atur manual
+local LINE_SECONDS     = 8.0   -- batas panjang prediksi (detik gerak bola) — KONSTAN
+local RT_MIN_INTERVAL  = 0.016 -- simulasi paling cepat tiap frame
 local RT_CPU_SHARE     = 0.25  -- batas porsi CPU untuk simulasi (menentukan interval)
 local HIDE_GRACE       = 0.25  -- toleransi sebelum garis disembunyikan
-local DEBOUNCE         = 0.06  -- hanya dipakai jika Config tidak bisa diubah
+local DEBOUNCE         = 0.06  -- hanya dipakai jika tidak ada simulasi sinkron
 local DETECT_INTERVAL  = 0.5   -- seberapa sering deteksi mode/grup
 local SHOW_HUD         = true  -- label hasil deteksi di layar
 local MAX_RAIL_BOUNCES = 6
@@ -71,21 +71,557 @@ assert(type(origSimulate) == "function", "[Line v17] Physics.Simulate tidak dite
 local ORIG_MAXTIME = CFG.MaxTime
 local CAN_MUTATE   = pcall(function() CFG.MaxTime = ORIG_MAXTIME end)
 
-local function runSync(map, dx, dy, horizon)
+local function runSync(map, dx, dy, horizon, power)
     local t0 = os.clock()
     pcall(function() CFG.MaxTime = horizon end)
     local ok, res = pcall(origSimulate, map, {
-        DirX = dx, DirY = dy, Power = ASSUMED_POWER, SpinX = SPIN_X, SpinY = SPIN_Y,
+        DirX = dx, DirY = dy, Power = power or ASSUMED_POWER, SpinX = SPIN_X, SpinY = SPIN_Y,
     })
     pcall(function() CFG.MaxTime = ORIG_MAXTIME end)
     return ok, res, os.clock() - t0
 end
 
+-- ══════════════════════════════════════════════════════
+-- FAST SIM: port setia Physics.Simulate (algoritma & urutan operasi identik),
+-- tapi hanya memproses bola yang BERGERAK + kuliing pasangan tabrakan.
+-- Hasil divalidasi terhadap Physics.Simulate asli saat startup (self-check).
+-- ══════════════════════════════════════════════════════
+local FastSim = {}
+do
+    local sqrt, abs, log, exp, huge = math.sqrt, math.abs, math.log, math.exp, math.huge
+    local TB    = BilliardConfig.Table
+    local PH    = BilliardConfig.Physics
+    local HalfX, HalfY = Physics.HalfX, Physics.HalfY
+    local R     = Physics.Radius
+    local CM, SM = TB.CornerMouth, TB.SideMouth
+    local Pk, Jaws = Physics.Pockets, Physics.Jaws
+    local SF    = PH.SlideFriction
+    local RD    = PH.RollDrag
+    local U146  = PH.RollFriction / PH.RollDrag
+    local STEP  = 1 / PH.StepRate
+    local D     = 2 * R
+    local D2    = D * D
+    local U12   = D + (PH.ContactSlop or 0.003)
+    local U13   = U12 * U12
+    local RAILB, RAILH, RAILHS, GRIP = PH.RailBounce, PH.RailBounceHard, PH.RailHardSpeed, PH.RailGrip
+    local JAWB, BALLB = PH.JawBounce, PH.BallBounce
+    local SIDEF, SIDED, OUTM = PH.SideFactor, PH.SideDecay, PH.OutMargin
+    local MINS, MAXS, SPINR = PH.MinSpeed, PH.MaxSpeed, PH.SpinRoll
+    local NPK, NJAW = #Pk, #Jaws
+
+    -- state per bola (indeks 0..15)
+    local alive, stopped = {}, {}
+    local T0, X0, Y0, VX0, VY0, AX, AY, SX0, SY0, TEND = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+    local CX, CY, CVX, CVY, CSX, CSY = {}, {}, {}, {}, {}, {}
+    local keys, nkeys, pots, first, curT, spinXv
+    local moving = {}
+
+    local function emit(i, imp)
+        local n = nkeys
+        keys[n + 1] = i;      keys[n + 2] = T0[i];  keys[n + 3] = X0[i];  keys[n + 4] = Y0[i]
+        keys[n + 5] = VX0[i]; keys[n + 6] = VY0[i]; keys[n + 7] = AX[i];  keys[n + 8] = AY[i]
+        keys[n + 9] = SX0[i]; keys[n + 10] = SY0[i]; keys[n + 11] = imp or 0
+        nkeys = n + 11
+    end
+
+    local function rekey(i, t, x, y, vx, vy, sx, sy, imp)
+        local slx, sly = vx - sx, vy - sy
+        local slip = sqrt(slx * slx + sly * sly)
+        T0[i] = t; X0[i] = x; Y0[i] = y; VX0[i] = vx; VY0[i] = vy
+        if not (slip > 1e-6) then
+            local sp = sqrt(vx * vx + vy * vy)
+            AX[i] = 0; AY[i] = 0; SX0[i] = vx; SY0[i] = vy
+            if not (sp > 1e-6) then
+                VX0[i] = 0; VY0[i] = 0; SX0[i] = 0; SY0[i] = 0
+                TEND[i] = huge; stopped[i] = true
+            else
+                TEND[i] = t + log((sp + U146) / U146) / RD
+                stopped[i] = false
+            end
+        else
+            AX[i] = -SF * slx / slip; AY[i] = -SF * sly / slip
+            SX0[i] = sx; SY0[i] = sy
+            TEND[i] = t + slip / (3.5 * SF)
+            stopped[i] = false
+        end
+        CX[i] = x; CY[i] = y
+        CVX[i] = VX0[i]; CVY[i] = VY0[i]
+        CSX[i] = SX0[i]; CSY[i] = SY0[i]
+        if imp ~= nil then emit(i, imp) end
+    end
+
+    local function sample(i, t)
+        local dt = t - T0[i]
+        local ax, ay = AX[i], AY[i]
+        if ax == 0 and ay == 0 then
+            local vx, vy = VX0[i], VY0[i]
+            local sp = sqrt(vx * vx + vy * vy)
+            if not (sp > 0) then
+                CX[i] = X0[i]; CY[i] = Y0[i]; CVX[i] = 0; CVY[i] = 0; CSX[i] = 0; CSY[i] = 0
+                return
+            end
+            local dist, spd
+            if dt > 0 then
+                local tt = dt
+                if dt >= (TEND[i] - T0[i]) - 1e-9 then
+                    -- dekat/lewat waktu berhenti: hitung persis seperti aslinya
+                    local tstop = log((sp + U146) / U146) / RD
+                    if tstop <= dt then tt = tstop end
+                end
+                local e = exp(-RD * tt)
+                dist = (sp + U146) * (1 - e) / RD - U146 * tt
+                spd = (sp + U146) * e - U146
+                if spd < 0 then spd = 0 end
+            else
+                dist, spd = 0, sp
+            end
+            local ux, uy = vx / sp, vy / sp
+            CX[i] = X0[i] + ux * dist; CY[i] = Y0[i] + uy * dist
+            local cvx, cvy = ux * spd, uy * spd
+            CVX[i] = cvx; CVY[i] = cvy; CSX[i] = cvx; CSY[i] = cvy
+        else
+            CX[i] = X0[i] + VX0[i] * dt + 0.5 * ax * dt * dt
+            CY[i] = Y0[i] + VY0[i] * dt + 0.5 * ay * dt * dt
+            CVX[i] = VX0[i] + ax * dt; CVY[i] = VY0[i] + ay * dt
+            CSX[i] = SX0[i] - 2.5 * ax * dt; CSY[i] = SY0[i] - 2.5 * ay * dt
+        end
+    end
+
+    local function bounce(i, nx, ny, coef)
+        local vx, vy = CVX[i], CVY[i]
+        local vn = vx * nx + vy * ny
+        if vn >= 0 then return false end
+        local f = -vn / RAILHS
+        if f > 1 then f = 1 end
+        local b = coef - (coef - RAILH) * f
+        local tx, ty = -ny, nx
+        local vt = vx * tx + vy * ty
+        local st = CSX[i] * tx + CSY[i] * ty
+        vt = vt * GRIP
+        if i == 0 and spinXv ~= 0 then
+            vt = vt + spinXv * -vn * SIDEF
+            spinXv = spinXv * SIDED
+        end
+        rekey(i, curT, CX[i], CY[i], tx * vt - nx * vn * b, ty * vt - ny * vn * b, tx * st, ty * st, vn)
+        return true
+    end
+
+    local function contactBack(a, b)
+        local dx = CX[b] - CX[a]
+        local dy = CY[b] - CY[a]
+        local dvx = CVX[b] - CVX[a]
+        local dvy = CVY[b] - CVY[a]
+        local reach = U12 + (abs(dvx) + abs(dvy)) * STEP
+        if reach <= abs(dx) or reach <= abs(dy) then return nil end
+        local d2 = dx * dx + dy * dy
+        local v2 = dvx * dvx + dvy * dvy
+        local pv = dx * dvx + dy * dvy
+        local tb
+        if not (d2 < D2) then
+            if v2 > 1e-6 and pv > 0 then
+                local disc = pv * pv - v2 * (d2 - D2)
+                if disc > 0 then tb = (pv + sqrt(disc)) / v2 end
+            end
+        elseif not (v2 > 1e-6) then
+            tb = 0
+        else
+            tb = (pv + sqrt(pv * pv + v2 * (D2 - d2))) / v2
+        end
+        if not tb then
+            if D2 <= d2 and pv < 0 and v2 > 1e-6 and d2 - pv * pv / v2 < D2 then return nil end
+            if not (d2 < U13) then
+                if v2 > 1e-6 and pv > 0 then
+                    local disc = pv * pv - v2 * (d2 - U13)
+                    if disc > 0 then tb = (pv + sqrt(disc)) / v2 end
+                end
+            elseif not (v2 > 1e-6) then
+                tb = 0
+            else
+                tb = (pv + sqrt(pv * pv + v2 * (U13 - d2))) / v2
+            end
+        end
+        if not tb then return nil end
+        if U13 <= d2 and STEP < tb then return nil end
+        if tb > STEP then tb = STEP end
+        local back = tb
+        local m1, m2 = curT - T0[a], curT - T0[b]
+        if m1 < back then back = m1 end
+        if m2 < back then back = m2 end
+        if back < 0 then back = 0 end
+        return back, tb
+    end
+
+    local function nearestPocket(x, y)
+        local bi, bd = 1, huge
+        for i = 1, NPK do
+            local p = Pk[i]
+            local dx, dy = x - p[1], y - p[2]
+            local d = dx * dx + dy * dy
+            if d < bd then bi, bd = i, d end
+        end
+        return bi
+    end
+
+    local function pot(k, pocket)
+        alive[k] = false; stopped[k] = true
+        pots[#pots + 1] = { Ball = k, Pocket = pocket, T = curT }
+    end
+
+    local cand, nc = {}, 0
+
+    function FastSim.run(balls, params, horizon)
+        keys, nkeys, pots, first, curT = {}, 0, {}, nil, 0
+        for i = 0, 15 do
+            local b = balls[i]
+            if b then
+                alive[i] = true; stopped[i] = true
+                T0[i] = 0; X0[i] = b.x; Y0[i] = b.y
+                VX0[i] = 0; VY0[i] = 0; AX[i] = 0; AY[i] = 0; SX0[i] = 0; SY0[i] = 0
+                TEND[i] = huge
+                CX[i] = b.x; CY[i] = b.y; CVX[i] = 0; CVY[i] = 0; CSX[i] = 0; CSY[i] = 0
+            else
+                alive[i] = false; stopped[i] = true
+            end
+        end
+
+        local dx, dy = params.DirX or 1, params.DirY or 0
+        local len = sqrt(dx * dx + dy * dy)
+        if len <= 0 then dx, dy, len = 1, 0, 1 end
+        dx, dy = dx / len, dy / len
+        local pw = params.Power or 0
+        if pw < 0 then pw = 0 elseif pw > 1 then pw = 1 end
+        local speed = MINS + (MAXS - MINS) * pw
+        local sxp = params.SpinX or 0
+        if sxp < -1 then sxp = -1 elseif sxp > 1 then sxp = 1 end
+        spinXv = sxp
+        local syp = params.SpinY or 0
+        if syp < -1 then syp = -1 elseif syp > 1 then syp = 1 end
+        if alive[0] then
+            local s3 = speed * SPINR * syp
+            rekey(0, 0, CX[0], CY[0], dx * speed, dy * speed, dx * s3, dy * s3, 0)
+        end
+
+        local maxT = horizon or PH.MaxTime
+        while curT < maxT do
+            curT = curT + STEP
+            local t = curT
+
+            -- 1) maju ke waktu t: event slide->roll / berhenti, lalu sampling
+            local nm = 0
+            for j = 0, 15 do
+                if alive[j] and not stopped[j] then
+                    while TEND[j] <= t do
+                        local te = TEND[j]
+                        sample(j, te)
+                        if AX[j] ~= 0 or AY[j] ~= 0 then
+                            rekey(j, te, CX[j], CY[j], CVX[j], CVY[j], CVX[j], CVY[j], 0)
+                        else
+                            T0[j] = te; X0[j] = CX[j]; Y0[j] = CY[j]
+                            VX0[j] = 0; VY0[j] = 0; AX[j] = 0; AY[j] = 0; SX0[j] = 0; SY0[j] = 0
+                            TEND[j] = huge; stopped[j] = true
+                            CVX[j] = 0; CVY[j] = 0; CSX[j] = 0; CSY[j] = 0
+                            emit(j, 0)
+                        end
+                    end
+                    if not stopped[j] then
+                        sample(j, t)
+                        nm = nm + 1
+                        moving[nm] = j
+                    end
+                end
+            end
+
+            if nm == 0 then break end
+
+            -- 2) kantong / keluar meja
+            for m = 1, nm do
+                local k = moving[m]
+                local x, y = CX[k], CY[k]
+                if abs(x) > HalfX - 1.6 or abs(y) > HalfY - 1.6 then
+                    for pi = 1, NPK do
+                        local p = Pk[pi]
+                        local ddx, ddy = x - p[1], y - p[2]
+                        if ddx * ddx + ddy * ddy < p[3] * p[3] then
+                            pot(k, pi)
+                            break
+                        end
+                    end
+                    if alive[k] then
+                        if HalfX + OUTM < abs(x) or HalfY + OUTM < abs(y) then
+                            pot(k, nearestPocket(x, y))
+                        end
+                    end
+                end
+            end
+
+            -- 3) rail & jaw
+            for m = 1, nm do
+                local i = moving[m]
+                if alive[i] and not stopped[i] then
+                    local x, y = CX[i], CY[i]
+                    if abs(x) >= HalfX - R or abs(y) >= HalfY - R then
+                        if x > HalfX - R then
+                            if CVX[i] > 0 and not (HalfY - CM < abs(y)) then
+                                CX[i] = 2 * (HalfX - R) - x
+                                bounce(i, -1, 0, RAILB)
+                            end
+                        elseif x < -HalfX + R and CVX[i] < 0 then
+                            if not (HalfY - CM < abs(y)) then
+                                CX[i] = 2 * (-HalfX + R) - x
+                                bounce(i, 1, 0, RAILB)
+                            end
+                        end
+
+                        local y2, xx = CY[i], CX[i]
+                        if y2 > HalfY - R and CVY[i] > 0 then
+                            if not (abs(xx) > HalfX - CM or abs(xx) < SM) then
+                                CY[i] = 2 * (HalfY - R) - y2
+                                bounce(i, 0, -1, RAILB)
+                            end
+                        elseif y2 < -HalfY + R and CVY[i] < 0 then
+                            if not (abs(xx) > HalfX - CM or abs(xx) < SM) then
+                                CY[i] = 2 * (-HalfY + R) - y2
+                                bounce(i, 0, 1, RAILB)
+                            end
+                        end
+
+                        for j = 1, NJAW do
+                            local jw = Jaws[j]
+                            local jdx, jdy = CX[i] - jw[1], CY[i] - jw[2]
+                            local d2 = jdx * jdx + jdy * jdy
+                            if d2 < R * R and d2 > 0 then
+                                local dist = sqrt(d2)
+                                local nx, ny = jdx / dist, jdy / dist
+                                if CVX[i] * nx + CVY[i] * ny < 0 then
+                                    CX[i] = jw[1] + nx * R
+                                    CY[i] = jw[2] + ny * R
+                                    bounce(i, nx, ny, JAWB)
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- 4) tabrakan bola: hanya pasangan yang melibatkan bola bergerak
+            nc = 0
+            for m = 1, nm do
+                local a = moving[m]
+                if alive[a] and not stopped[a] then
+                    local ax_, ay_ = CX[a], CY[a]
+                    local avx, avy = CVX[a], CVY[a]
+                    for o = 0, 15 do
+                        if o ~= a and alive[o] and (stopped[o] or a < o) then
+                            local ddx = CX[o] - ax_
+                            local ddy = CY[o] - ay_
+                            local rvx = CVX[o] - avx
+                            local rvy = CVY[o] - avy
+                            if rvx < 0 then rvx = -rvx end
+                            if rvy < 0 then rvy = -rvy end
+                            local reach = U12 + (rvx + rvy) * STEP
+                            if ddx < reach and ddx > -reach and ddy < reach and ddy > -reach then
+                            local p, q = a, o
+                            if o < a then p, q = o, a end
+                            local back = contactBack(p, q)
+                            if back then
+                                nc = nc + 1
+                                local c = cand[nc]
+                                if c then c[1], c[2], c[3] = p, q, back
+                                else cand[nc] = { p, q, back } end
+                            end
+                            end
+                        end
+                    end
+                end
+            end
+            if nc > 0 then
+                local list = cand
+                if nc > 1 then
+                    -- urutan kandidat harus identik dengan Simulate asli: (p,q) menaik, lalu table.sort
+                    -- dengan pembanding yang sama (hasil seri deterministik untuk input yang sama)
+                    list = {}
+                    for i = 1, nc do list[i] = cand[i] end
+                    table.sort(list, function(x, y)
+                        if x[1] ~= y[1] then return x[1] < y[1] end
+                        return x[2] < y[2]
+                    end)
+                    table.sort(list, function(a1, a2)
+                        local v1 = a1[3]
+                        return a2[3] < v1
+                    end)
+                end
+                for ci = 1, nc do
+                    local c = list[ci]
+                    local a, b = c[1], c[2]
+                    local back, tb = contactBack(a, b)
+                    if back then
+                        local ct = curT - back
+                        local did = false
+                        if back > 0 then sample(a, ct); sample(b, ct) end
+                        local pdx, pdy = CX[b] - CX[a], CY[b] - CY[a]
+                        local dist = sqrt(pdx * pdx + pdy * pdy)
+                        local nx, ny
+                        if back + 1e-9 < tb then
+                            local ex = tb - back
+                            local qx = pdx - (CVX[b] - CVX[a]) * ex
+                            local qy = pdy - (CVY[b] - CVY[a]) * ex
+                            local ql = sqrt(qx * qx + qy * qy)
+                            if ql > 0 then nx, ny = qx / ql, qy / ql end
+                        elseif dist > 0 then
+                            nx, ny = pdx / dist, pdy / dist
+                        end
+                        if nx then
+                            local rel = (CVX[a] - CVX[b]) * nx + (CVY[a] - CVY[b]) * ny
+                            if rel > 0 then
+                                local imp = (1 + BALLB) / 2 * rel
+                                local half = (D - dist) / 2
+                                if half < 0 then half = 0 end
+                                rekey(a, ct, CX[a] - nx * half, CY[a] - ny * half,
+                                    CVX[a] - imp * nx, CVY[a] - imp * ny, CSX[a], CSY[a], rel)
+                                rekey(b, ct, CX[b] + nx * half, CY[b] + ny * half,
+                                    CVX[b] + imp * nx, CVY[b] + imp * ny, CSX[b], CSY[b], rel)
+                                if a == 0 and first == nil then first = b end
+                                did = true
+                            end
+                        end
+                        if back > 0 or did then sample(a, curT); sample(b, curT) end
+                    end
+                end
+            end
+        end
+
+        -- bola yang masih bergerak saat batas waktu: dibekukan di posisi saat itu
+        for i = 0, 15 do
+            if alive[i] and not stopped[i] then
+                sample(i, curT)
+                local x, y = CX[i], CY[i]
+                T0[i] = curT; X0[i] = x; Y0[i] = y
+                VX0[i] = 0; VY0[i] = 0; AX[i] = 0; AY[i] = 0; SX0[i] = 0; SY0[i] = 0
+                TEND[i] = huge; stopped[i] = true
+                CVX[i] = 0; CVY[i] = 0; CSX[i] = 0; CSY[i] = 0
+                emit(i, 0)
+            end
+        end
+
+        -- pemisahan overlap akhir (sama dengan Simulate asli)
+        for _ = 1, 4 do
+            local changed = false
+            for i13 = 0, 14 do
+                if alive[i13] then
+                    for i14 = i13 + 1, 15 do
+                        if alive[i14] then
+                            local ddx, ddy = CX[i14] - CX[i13], CY[i14] - CY[i13]
+                            local d2 = ddx * ddx + ddy * ddy
+                            if d2 < D2 - 1e-6 and d2 > 0 then
+                                local dist = sqrt(d2)
+                                local push = (D - dist) / 2 + 0.0001
+                                local nx, ny = ddx / dist, ddy / dist
+                                CX[i13] = CX[i13] - nx * push; CY[i13] = CY[i13] - ny * push
+                                CX[i14] = CX[i14] + nx * push; CY[i14] = CY[i14] + ny * push
+                                for s = 1, 2 do
+                                    local i = (s == 1) and i13 or i14
+                                    local x, y = CX[i], CY[i]
+                                    if not (HalfY - CM < abs(y)) then
+                                        x = math.max(-HalfX + R, math.min(HalfX - R, x))
+                                    end
+                                    local inMouth = true
+                                    if not (HalfX - CM < abs(x)) then inMouth = abs(x) < SM end
+                                    if not inMouth then
+                                        y = math.max(-HalfY + R, math.min(HalfY - R, y))
+                                    end
+                                    T0[i] = curT; X0[i] = x; Y0[i] = y
+                                    VX0[i] = 0; VY0[i] = 0; AX[i] = 0; AY[i] = 0; SX0[i] = 0; SY0[i] = 0
+                                    TEND[i] = huge; stopped[i] = true
+                                    CX[i] = x; CY[i] = y; CVX[i] = 0; CVY[i] = 0; CSX[i] = 0; CSY[i] = 0
+                                    emit(i, 0)
+                                end
+                                changed = true
+                            end
+                        end
+                    end
+                end
+            end
+            if not changed then break end
+        end
+
+        local final = {}
+        for i = 0, 15 do
+            if alive[i] then final[i] = { x = CX[i], y = CY[i] } end
+        end
+        return { Keys = keys, Pots = pots, First = first, Final = final, Time = curT }
+    end
+end
+
+-- ══════════════════════════════════════════════════════
+-- SELF-CHECK: simulasi cepat harus IDENTIK dengan Physics.Simulate asli.
+-- Kalau tidak (mis. game di-update), otomatis pakai simulasi asli (lebih berat).
+-- ══════════════════════════════════════════════════════
+local FAST_OK, FAST_WHY = false, "belum dicek"
+
+local function sameSim(a, b)
+    if #a.Pots ~= #b.Pots then return false, "jumlah bola masuk" end
+    for i, p in ipairs(a.Pots) do
+        local q = b.Pots[i]
+        if p.Ball ~= q.Ball or p.Pocket ~= q.Pocket then return false, "kantong" end
+    end
+    if a.First ~= b.First then return false, "bola pertama" end
+    for id = 0, 15 do
+        local x, y = a.Final[id], b.Final[id]
+        if (x == nil) ~= (y == nil) then return false, "bola akhir" end
+        if x and (math.abs(x.x - y.x) > 1e-5 or math.abs(x.y - y.y) > 1e-5) then return false, "posisi akhir" end
+    end
+    if #a.Keys ~= #b.Keys then return false, "jumlah keyframe" end
+    return true
+end
+
+local function selfCheck()
+    if not (Physics.Jaws and Physics.Pockets) then return false, "Physics.Jaws/Pockets tidak ada" end
+    local balls = {
+        [0] = { x = -6.0, y = 0.4 }, [1] = { x = -1.5, y = 1.1 }, [2] = { x = 2.0, y = -2.2 },
+        [3] = { x = 4.5, y = 0.2 }, [8] = { x = 0.5, y = 3.0 }, [9] = { x = -3.0, y = -3.0 },
+        [10] = { x = 7.0, y = 3.5 }, [11] = { x = -8.0, y = -1.0 },
+    }
+    local shots = {
+        { DirX = 0.93, DirY = 0.37, Power = 0.55, SpinX = 0, SpinY = 0 },
+        { DirX = -0.3, DirY = -0.95, Power = 0.9, SpinX = 0.3, SpinY = -0.2 },
+        { DirX = 0.6, DirY = -0.8, Power = 0.35, SpinX = 0, SpinY = 0.4 },
+        { DirX = 1, DirY = 0.02, Power = 1, SpinX = 0, SpinY = 0 },
+    }
+    for i, sh in ipairs(shots) do
+        local okR, ref = pcall(origSimulate, balls, sh)
+        local okF, fast = pcall(FastSim.run, balls, sh, nil)
+        if not (okR and type(ref) == "table") then return false, "Physics.Simulate error" end
+        if not (okF and type(fast) == "table") then return false, "simulasi cepat error: " .. tostring(fast) end
+        local same, why = sameSim(ref, fast)
+        if not same then return false, "tembakan " .. i .. ": " .. why end
+    end
+    return true, "identik"
+end
+
+do
+    local ok, a, b = pcall(selfCheck)
+    if ok then FAST_OK, FAST_WHY = a, b else FAST_OK, FAST_WHY = false, tostring(a) end
+    if FAST_OK then
+        print("[Line v17] simulasi cepat: OK (identik dengan Physics.Simulate asli)")
+    else
+        warn("[Line v17] simulasi cepat TIDAK cocok (" .. tostring(FAST_WHY) .. ") -> memakai Physics.Simulate asli (lebih berat)")
+    end
+end
+
+local manualPower = nil
+local curPower, curPowerSrc = ASSUMED_POWER, "tebakan"
+
 local manualMode, manualGroup = nil, nil
 
 _G.SetAssumedPower = function(p)
     ASSUMED_POWER = math.clamp(p or 0.5, 0, 1)
-    print(string.format("[Line v17] Power=%.2f", ASSUMED_POWER))
+    print(string.format("[Line v17] Power cadangan=%.2f", ASSUMED_POWER))
+end
+
+_G.LockPower = function(p)
+    if type(p) == "number" then manualPower = math.clamp(p, 0, 1) else manualPower = nil end
+    print("[Line v17] Power dikunci:", manualPower and string.format("%.2f", manualPower) or "AUTO (live)")
 end
 
 _G.SetSpin = function(x, y)
@@ -117,7 +653,7 @@ local function getBallGroup(id)
 end
 
 local function t2w(view, tx, ty)
-    local ok, cf = pcall(function() return view:ToWorld(tx, ty) end)
+    local ok, cf = pcall(view.ToWorld, view, tx, ty)
     if ok and cf then
         if typeof(cf) == "Vector3" then return cf + Vector3.new(0, 0.5, 0) end
         return cf.Position + Vector3.new(0, 0.5, 0)
@@ -161,14 +697,20 @@ local function looksLikeBalls(t)
 end
 
 local hookedPhysics, hookedView = {}, {}
+local capturedPrimary = false -- sudah pernah menangkap dari Physics.Predict?
 
 for _, name in ipairs({ "Predict", "IsFree", "NearestFree", "FreeSpot" }) do
     local f = Physics[name]
     if type(f) == "function" then
+        local primary = (name == "Predict")
         local ok = pcall(function()
             Physics[name] = function(balls, ...)
-                if type(balls) == "table" and balls ~= capturedBalls and looksLikeBalls(balls) then
+                -- Predict = fungsi bidik, sumber paling stabil. Lainnya hanya dipakai bila Predict belum pernah terlihat
+                -- (mencegah tabel bola berpindah-pindah antar sumber -> garis kedip)
+                if type(balls) == "table" and balls ~= capturedBalls and (primary or not capturedPrimary)
+                    and looksLikeBalls(balls) then
                     capturedBalls = balls
+                    if primary then capturedPrimary = true end
                 end
                 return f(balls, ...)
             end
@@ -491,7 +1033,8 @@ local function hudText()
     else
         body = up(SG.Open or "MEJA BEBAS")
     end
-    return head .. "  •  " .. body
+    local pw = string.format("PWR %d%%%s", math.floor(curPower * 100 + 0.5), (curPowerSrc == "live" or curPowerSrc == "manual") and "" or "*")
+    return head .. "  •  " .. body .. "  •  " .. pw
 end
 
 -- ══════════════════════════════════════════════════════
@@ -509,7 +1052,7 @@ if SHOW_HUD then
         hudLabel = Instance.new("TextLabel")
         hudLabel.AnchorPoint = Vector2.new(0.5, 0)
         hudLabel.Position = UDim2.new(0.5, 0, 0, 52)
-        hudLabel.Size = UDim2.new(0, 330, 0, 22)
+        hudLabel.Size = UDim2.new(0, 410, 0, 22)
         hudLabel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
         hudLabel.BackgroundTransparency = 0.45
         hudLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -631,16 +1174,11 @@ local function keyPos(k, t)
 end
 
 local function addSegments(out, k, tEnd, endX, endY, color, alpha, width)
-    local n = 1
-    if not (k[6] == 0 and k[7] == 0) then
-        local sp = math.sqrt(k[4] * k[4] + k[5] * k[5])
-        local ac = math.sqrt(k[6] * k[6] + k[7] * k[7])
-        if sp * ac > 1e-6 then
-            local cross = math.abs(k[4] * k[7] - k[5] * k[6]) / (sp * ac)
-            if cross > 0.02 then n = SLIDE_SAMPLES end
-        end
-    end
     local dur = tEnd - k[1]
+    local n = 1
+    if not (k[6] == 0 and k[7] == 0) and dur > 0.04 then
+        n = SLIDE_SAMPLES -- jumlah potongan konstan untuk slide -> jumlah beam tidak naik-turun antar frame
+    end
     local px, py = k[2], k[3]
     for s = 1, n do
         local x, y
@@ -690,7 +1228,12 @@ local function buildDraw(res, ctx, truncated)
     local firstId = res.First
     local firstColor = firstId and legal(firstId) or C_OBJ
 
-    for id, list in pairs(tracks) do
+    local ids = {}
+    for id in pairs(tracks) do ids[#ids + 1] = id end
+    table.sort(ids) -- urutan tetap: bola 0 dulu -> indeks beam stabil antar frame
+
+    for _, id in ipairs(ids) do
+        local list = tracks[id]
         table.sort(list, function(a, b)
             if a[1] ~= b[1] then return a[1] < b[1] end
             return a[11] < b[11]
@@ -788,13 +1331,86 @@ local function drawQuick(view, d)
 end
 
 -- ══════════════════════════════════════════════════════
+-- POWER LIVE: baca label persen ("NN%") di bar TEMBAK + ingat power tembakan terakhir
+-- ══════════════════════════════════════════════════════
+local powerLabel, lastPowerFind = nil, -10
+local livePct, peakPct, lastShotPower = 0, 0, nil
+
+local function findPowerLabel()
+    local root = guiRoot()
+    if not root then return nil end
+    local pname = GC.Power or "Power"
+    local best, bestScore = nil, 0
+    for _, o in ipairs(root:GetDescendants()) do
+        if o:IsA("TextLabel") or o:IsA("TextButton") then
+            local t = o.Text
+            if type(t) == "string" and t:match("^%s*%d+%s*%%%s*$") then
+                local score = 1
+                local cur = o
+                while cur and cur ~= root do
+                    if cur.Name == pname then score = 2; break end
+                    cur = cur.Parent
+                end
+                if score > bestScore then best, bestScore = o, score end
+            end
+        end
+    end
+    return best
+end
+
+local function updatePower(now)
+    if (not powerLabel or not powerLabel.Parent) and now - lastPowerFind > 1 then
+        lastPowerFind = now
+        local found = findPowerLabel()
+        if found and found ~= powerLabel then
+            local path = found.Name
+            pcall(function() path = found:GetFullName() end)
+            print("[Line v17] label power ditemukan: " .. path .. " = " .. tostring(found.Text))
+        end
+        powerLabel = found
+    end
+    if not powerLabel then return end
+    local ok, txt = pcall(function() return powerLabel.Text end)
+    local pct = ok and tonumber(string.match(tostring(txt), "(%d+)")) or nil
+    if not pct then return end
+    if pct > 0 then
+        livePct = pct
+        if pct > peakPct then peakPct = pct end
+    else
+        if peakPct > 0 then lastShotPower = peakPct / 100; peakPct = 0 end -- baru dilepas: ingat power tembakan itu
+        livePct = 0
+    end
+end
+
+local function effectivePower()
+    if manualPower then return manualPower, "manual" end
+    if livePct > 0 then return livePct / 100, "live" end
+    if lastShotPower then return lastShotPower, "tembakan terakhir" end
+    return ASSUMED_POWER, "tebakan"
+end
+
+-- ══════════════════════════════════════════════════════
 -- SIMULASI
 -- ══════════════════════════════════════════════════════
 local simToken, runningSig, failedSig = 0, nil, nil
 local good, goodSig, goodTime, drawnD = nil, nil, 0, nil
+local lastRT, rtInterval, rtEma, rtHorizon, lastAdj = 0, RT_MIN_INTERVAL, 0, LINE_SECONDS, 0
+local stats = { sims = 0, simFails = 0, quick = 0, redraws = 0, simMs = 0, maxMs = 0 } -- diagnostik
 
--- cadangan bila Config tidak bisa diubah: simulasi penuh async (garis lama tetap tampil sampai siap)
-local function startSim(sig, d, srcTbl, dx, dy)
+-- ok, hasil, waktu CPU, horizon yang dipakai
+local function simulate(map, dx, dy, power)
+    if FAST_OK then
+        local t0 = os.clock()
+        local ok, res = pcall(FastSim.run, map,
+            { DirX = dx, DirY = dy, Power = power, SpinX = SPIN_X, SpinY = SPIN_Y }, LINE_SECONDS)
+        return ok, res, os.clock() - t0, LINE_SECONDS
+    end
+    local ok, res, took = runSync(map, dx, dy, rtHorizon, power)
+    return ok, res, took, rtHorizon
+end
+
+-- cadangan terakhir (tanpa simulasi sinkron): simulasi asli async, garis lama tetap tampil sampai siap
+local function startSim(sig, d, srcTbl, dx, dy, power)
     local map = snapshot(srcTbl, d.cueX, d.cueY, d.pred)
     local ctx = makeCtx(map)
     local token = simToken
@@ -803,7 +1419,7 @@ local function startSim(sig, d, srcTbl, dx, dy)
     task.spawn(function()
         local params = {
             DirX = dx, DirY = dy,
-            Power = ASSUMED_POWER, SpinX = SPIN_X, SpinY = SPIN_Y,
+            Power = power, SpinX = SPIN_X, SpinY = SPIN_Y,
             Yield = function()
                 if token ~= simToken then error("line:stale", 0) end
                 task.wait()
@@ -827,7 +1443,7 @@ local function startSim(sig, d, srcTbl, dx, dy)
     end)
 end
 
-local function computeSig(d, src)
+local function computeSig(d, src, power)
     local dx, dy = d.pred.X - d.cueX, d.pred.Y - d.cueY
     local l = math.sqrt(dx * dx + dy * dy)
     if l < 1e-4 then return nil end
@@ -842,20 +1458,28 @@ local function computeSig(d, src)
         end
     end
     local sig = string.format("%.3f|%.3f|%.2f|%.2f|%.1f|%.2f|%.2f|%.2f|%s",
-        dx, dy, d.cueX, d.cueY, h, ASSUMED_POWER, SPIN_X, SPIN_Y, R.key)
+        dx, dy, d.cueX, d.cueY, h, power, SPIN_X, SPIN_Y, R.key)
     return sig, dx, dy
 end
 
 -- ══════════════════════════════════════════════════════
--- HOOK ShowGuide / HideGuide
+-- STATE GUIDE + UPDATE
 --   Garis kita MENGIKUTI status guide bawaan. Semua sinyal "mati" (HideGuide,
 --   ShowGuide giliran lawan / tanpa pred) diberi toleransi HIDE_GRACE; satu sinyal
 --   "hidup" membatalkannya. Tanpa timeout -> saat diam garis tetap tampil.
+--   update() dijalankan DI DALAM hook ShowGuide (frame yang sama dengan garis bawaan,
+--   jadi tidak tertinggal) dan juga tiap RenderStepped (untuk idle/sembunyi).
 -- ══════════════════════════════════════════════════════
 local lastData, guideOn = nil, false
 local offSince = nil
 local needNativeHide = false
 local cueMatched, mismatchSince = false, nil
+local active = true
+local curSig, sigTime = nil, 0
+local failSig = nil
+local lastDetect = 0
+local drawn = false
+local update -- forward
 
 local origShow = TableView.ShowGuide
 local origHide = TableView.HideGuide
@@ -871,6 +1495,10 @@ TableView.ShowGuide = function(self, cueX, cueY, pred, myTurn, bad)
         guideOn = true
         offSince = nil
         needNativeHide = true
+        if active and update then
+            local ok, err = pcall(update, os.clock())
+            if not ok then warnOnce("update: " .. tostring(err)) end
+        end
     else
         offSince = offSince or os.clock()
     end
@@ -881,13 +1509,6 @@ TableView.HideGuide = function(self, ...)
     offSince = offSince or os.clock()
     return -- penyembunyian ditunda di loop supaya tidak berkedip
 end
-
-local active = true
-local curSig, sigTime = nil, 0
-local failSig = nil
-local lastRT, rtInterval, rtEma, rtHorizon, lastAdj = 0, RT_MIN_INTERVAL, 0, LINE_SECONDS, 0
-local lastDetect = 0
-local drawn = false
 
 local function cleanup()
     if drawn then hideAll(); drawn = false end
@@ -901,10 +1522,7 @@ local function cleanup()
     runningSig = nil
 end
 
-local frameConn = RunService.RenderStepped:Connect(function()
-    if not active then return end
-    local now = os.clock()
-
+update = function(now)
     if guideOn and offSince and now - offSince > HIDE_GRACE then
         guideOn = false
     end
@@ -950,9 +1568,15 @@ local frameConn = RunService.RenderStepped:Connect(function()
         local ok, err = pcall(updateRules, src)
         if not ok then warnOnce("deteksi aturan gagal: " .. tostring(err)) end
     end
+
+    -- power live (dibaca tiap frame; murah)
+    updatePower(now)
+    local power, psrc = effectivePower()
+    power = math.floor(power * 100 + 0.5) / 100
+    curPower, curPowerSrc = power, psrc
     setHud(true)
 
-    local sig, dx, dy = computeSig(d, src)
+    local sig, dx, dy = computeSig(d, src, power)
     if not sig then return end
 
     if sig ~= curSig then
@@ -962,13 +1586,16 @@ local frameConn = RunService.RenderStepped:Connect(function()
     end
 
     -- SIMULASI. Hasil lama tetap ditampilkan sampai hasil baru siap -> tidak ada kedip.
-    if CAN_MUTATE then
+    if FAST_OK or CAN_MUTATE then
         if goodSig ~= sig and failSig ~= sig and now - lastRT >= rtInterval then
             lastRT = now
             local map = snapshot(src, d.cueX, d.cueY, d.pred)
-            local ok, res, took = runSync(map, dx, dy, rtHorizon)
+            local ok, res, took, horizon = simulate(map, dx, dy, power)
+            stats.sims = stats.sims + 1
+            stats.simMs = stats.simMs + took * 1000
+            if took * 1000 > stats.maxMs then stats.maxMs = took * 1000 end
             if ok and type(res) == "table" then
-                local truncated = (res.Time or 0) >= rtHorizon - 0.02
+                local truncated = (res.Time or 0) >= horizon - 0.02
                 local ok2, D = pcall(buildDraw, res, makeCtx(map), truncated)
                 if ok2 then
                     good, goodSig, goodTime = D, sig, now
@@ -978,20 +1605,23 @@ local frameConn = RunService.RenderStepped:Connect(function()
                 end
             else
                 failSig = sig
-                warnOnce("Physics.Simulate (realtime) gagal: " .. tostring(res))
+                stats.simFails = stats.simFails + 1
+                warnOnce("Simulasi gagal: " .. tostring(res))
             end
-            -- laju simulasi menyesuaikan CPU lewat INTERVAL; panjang garis hanya turun kalau CPU berat terus-menerus
+            -- laju simulasi menyesuaikan CPU lewat INTERVAL
             rtEma = (rtEma == 0) and took or (rtEma * 0.7 + took * 0.3)
             rtInterval = math.clamp(rtEma / RT_CPU_SHARE, RT_MIN_INTERVAL, 0.25)
-            if rtEma > 0.02 and now - lastAdj > 1.5 and rtHorizon > 1.2 then
-                rtHorizon = math.max(1.2, rtHorizon * 0.85); lastAdj = now
-            elseif rtEma < 0.004 and now - lastAdj > 3 and rtHorizon < LINE_SECONDS then
-                rtHorizon = math.min(LINE_SECONDS, rtHorizon * 1.1); lastAdj = now
+            if not FAST_OK then -- hanya simulasi asli (berat) yang boleh memendekkan horizon
+                if rtEma > 0.02 and now - lastAdj > 1.5 and rtHorizon > 1.2 then
+                    rtHorizon = math.max(1.2, rtHorizon * 0.85); lastAdj = now
+                elseif rtEma < 0.004 and now - lastAdj > 3 and rtHorizon < LINE_SECONDS then
+                    rtHorizon = math.min(LINE_SECONDS, rtHorizon * 1.1); lastAdj = now
+                end
             end
         end
     else
         if goodSig ~= sig and runningSig ~= sig and failedSig ~= sig and (now - sigTime) >= DEBOUNCE then
-            startSim(sig, d, src, dx, dy)
+            startSim(sig, d, src, dx, dy, power)
         end
     end
 
@@ -1010,9 +1640,11 @@ local frameConn = RunService.RenderStepped:Connect(function()
             end)
             endFrame()
             drawn = true
+            stats.redraws = stats.redraws + 1
             if ok then drawnD = good else drawnD = nil; warnOnce(err) end
         end
     else
+        stats.quick = stats.quick + 1
         beginFrame()
         local ok, err = pcall(function()
             drawRings(d.view, nil)
@@ -1022,6 +1654,12 @@ local frameConn = RunService.RenderStepped:Connect(function()
         drawn, drawnD = true, nil
         if not ok then warnOnce(err) end
     end
+end
+
+local frameConn = RunService.RenderStepped:Connect(function()
+    if not active then return end
+    local ok, err = pcall(update, os.clock())
+    if not ok then warnOnce("update: " .. tostring(err)) end
 end)
 
 -- ══════════════════════════════════════════════════════
@@ -1051,18 +1689,24 @@ _G.LineInfo = function()
     if src then for _, b in pairs(src) do if readXY(b) then count = count + 1 end end end
     local names = {}
     for n in pairs(hookedPhysics) do names[#names + 1] = n end
-    print(string.format("[Line v17] sumber=%s | bola terbaca=%d | hook Physics={%s} | power=%.2f spin=(%.2f,%.2f) | realtime=%s horizon=%.1fs interval=%.0fms",
-        tostring(sourceName), count, table.concat(names, ","), ASSUMED_POWER, SPIN_X, SPIN_Y,
-        tostring(CAN_MUTATE), rtHorizon, rtInterval * 1000))
+    print(string.format("[Line v17] sumber bola=%s (%d bola) | hook Physics={%s}", tostring(sourceName), count, table.concat(names, ",")))
+    print(string.format("   simulasi=%s (%s) | interval=%.0fms | power=%.2f (%s) live=%d%% terakhir=%s | spin=(%.2f,%.2f)",
+        FAST_OK and "CEPAT" or "ASLI", tostring(FAST_WHY), rtInterval * 1000, curPower, curPowerSrc, livePct,
+        lastShotPower and string.format("%.2f", lastShotPower) or "-", SPIN_X, SPIN_Y))
+    print(string.format("   statistik: simulasi=%d (gagal %d) rata2=%.2fms maks=%.2fms | gambar ulang=%d | frame garis-cepat=%d",
+        stats.sims, stats.simFails, stats.sims > 0 and stats.simMs / stats.sims or 0, stats.maxMs, stats.redraws, stats.quick))
+    print(string.format("   label power=%s", powerLabel and (powerLabel.Name .. " = " .. tostring(powerLabel.Text)) or "TIDAK DITEMUKAN (jalankan _G.LineGui())"))
     if lastData then
         print("[Line v17] field TableView (instance):")
         for k, v in pairs(lastData.view) do
-            local s = tostring(v)
-            if #s > 60 then s = s:sub(1, 60) .. "..." end
-            print(string.format("   %s [%s] = %s", tostring(k), type(v), s))
+            local str = tostring(v)
+            if #str > 60 then str = str:sub(1, 60) .. "..." end
+            print(string.format("   %s [%s] = %s", tostring(k), type(v), str))
         end
     end
 end
+
+_G.LineStats = function() return stats end
 
 _G.StopLine = function()
     active = false
