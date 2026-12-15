@@ -35,8 +35,8 @@ task.wait(2)
 -- ══════════════════════════════════════════════════════
 -- TUNABLE
 -- ══════════════════════════════════════════════════════
-local ASSUMED_POWER       = 0.5
-local MIN_FALLBACK_POWER  = 0.35
+local ASSUMED_POWER       = 0.80
+local MIN_FALLBACK_POWER  = 0.80
 local SPIN_X, SPIN_Y      = 0, 0
 local LINE_SECONDS        = 8.0
 local RT_MIN_INTERVAL     = 0.016
@@ -45,7 +45,7 @@ local HIDE_GRACE          = 0.25
 local DEBOUNCE            = 0.06
 local DETECT_INTERVAL     = 0.5
 local SHOW_HUD            = true
-local MAX_RAIL_BOUNCES    = 6
+local MAX_RAIL_BOUNCES    = 8
 local SLIDE_SAMPLES       = 4
 local POCKET_COMMIT_DELAY = 0.10
 local BEAM_POS_TOLERANCE  = 0.10
