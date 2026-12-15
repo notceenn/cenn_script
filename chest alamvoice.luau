@@ -1,19 +1,21 @@
+--!native
+--!optimize 2
 --[[
-    CHESS ASSISTANT v3 — ENGINE MANDIRI
-    Engine baru (tidak lagi memakai Rules.Legal/Make/Unmake milik game):
-    - Move generator + make/unmake sendiri, diverifikasi dengan perft
-    - Zobrist hash inkremental, evaluasi inkremental (PeSTO) + struktur pion,
-      pion lolos, mobilitas, pasangan gajah, benteng di file terbuka,
-      keamanan raja (perisai pion + serangan ke zona raja), mop-up endgame
+    CHESS ASSISTANT v4 — ENGINE MANDIRI (diperkuat)
+    Engine (tidak memakai Rules.Legal/Make/Unmake milik game):
+    - Daftar bidak (piece list) + make/unmake inkremental, diverifikasi dengan perft
+      (6 posisi standar sampai depth 4) dan uji konsistensi hash/skor/daftar bidak
+    - Zobrist inkremental, evaluasi PeSTO + struktur pion (terhubung/terisolasi/ganda),
+      pion lolos (blokade, jarak raja, aturan kotak), mobilitas yang menghindari kotak
+      diserang pion, gajah buruk, ancaman pion, keamanan raja, KBN mate, skala remis
+    - Evaluasi malas (lazy) di quiescence + cache evaluasi
     - Iterative deepening + aspiration window + PVS
-    - Transposition table 131k slot, killer, history (dengan malus)
-    - Null move (aman zugzwang), reverse futility, futility, late move
-      pruning, late move reduction, check extension, mate distance pruning
-    - Quiescence + delta pruning + deteksi skak
+    - TT 512k slot (2-slot per bucket, usia + kedalaman), TT juga dipakai di quiescence
+    - Null move, razoring, reverse futility (peka "improving"), futility, SEE pruning,
+      late move pruning, LMR berbasis history, continuation history, countermove, killer
     - Deteksi remis: pengulangan, 50 langkah, materi tidak cukup
-    - SEE (pertukaran bidak akurat), countermove, TT 262k, manajemen waktu adaptif
     - Berpikir di waktu lawan (pondering) pada mode Seimbang/Maks
-    - Opening book (dibangun ulang dengan engine sendiri, transposisi otomatis)
+    - Opening book 60 baris (dibangun ulang dengan engine, semua langkah divalidasi legal)
     - Pencarian berbasis WAKTU & dipotong per-frame (slice) agar tidak lag
     - Pengiriman langkah dengan verifikasi + retry otomatis
 ]]
@@ -183,11 +185,26 @@ local h1, h2 = 0, 0
 local mgS, egS, phase = 0, 0, 0
 local kingSq = { 0, 0 }
 local cnt = create(16, 0)
+local PL = {}                      -- daftar kotak per jenis bidak (tanpa raja)
+for p = 0, 15 do PL[p] = create(12, 0) end
+local PI = create(64, 0)           -- indeks bidak di dalam PL
 local sp = 0
 local uCap, uCastle, uEp, uHalf = create(MAXSP, 0), create(MAXSP, 0), create(MAXSP, 0), create(MAXSP, 0)
 local uH1, uH2 = create(MAXSP, 0), create(MAXSP, 0)
 local uMg, uEg, uPh = create(MAXSP, 0), create(MAXSP, 0), create(MAXSP, 0)
 local histH1, histH2 = create(MAXSP, 0), create(MAXSP, 0)
+
+local bxor, band, bor, rshift, lshift = bit32.bxor, bit32.band, bit32.bor, bit32.rshift, bit32.lshift
+
+-- kotak bersebelahan (untuk uji raja)
+local KADJ = create(4096, false)
+for a = 1, 64 do
+    for b = 1, 64 do
+        if a ~= b and math.abs(FILE[a] - FILE[b]) <= 1 and math.abs(RANK[a] - RANK[b]) <= 1 then
+            KADJ[(a - 1) * 64 + b] = true
+        end
+    end
+end
 
 local function computeDerived()
     h1, h2, mgS, egS, phase = 0, 0, 0, 0, 0
@@ -195,26 +212,30 @@ local function computeDerived()
     for sq = 1, 64 do
         local p = board[sq]
         if p ~= 0 then
-            h1 = bit32.bxor(h1, zP1[p][sq]); h2 = bit32.bxor(h2, zP2[p][sq])
+            h1 = bxor(h1, zP1[p][sq]); h2 = bxor(h2, zP2[p][sq])
             mgS = mgS + PSMG[p][sq]; egS = egS + PSEG[p][sq]
             phase = phase + PHW[p]
-            cnt[p] = cnt[p] + 1
-            if p == 6 then kingSq[1] = sq elseif p == 14 then kingSq[2] = sq end
+            if p == 6 then kingSq[1] = sq; cnt[6] = 1
+            elseif p == 14 then kingSq[2] = sq; cnt[14] = 1
+            else
+                local n = cnt[p] + 1
+                cnt[p] = n; PL[p][n] = sq; PI[sq] = n
+            end
         end
     end
-    if side == 2 then h1 = bit32.bxor(h1, zS1); h2 = bit32.bxor(h2, zS2) end
-    h1 = bit32.bxor(h1, zC1[castle]); h2 = bit32.bxor(h2, zC2[castle])
-    if ep ~= 0 then h1 = bit32.bxor(h1, zE1[FILE[ep]]); h2 = bit32.bxor(h2, zE2[FILE[ep]]) end
+    if side == 2 then h1 = bxor(h1, zS1); h2 = bxor(h2, zS2) end
+    h1 = bxor(h1, zC1[castle]); h2 = bxor(h2, zC2[castle])
+    if ep ~= 0 then h1 = bxor(h1, zE1[FILE[ep]]); h2 = bxor(h2, zE2[FILE[ep]]) end
 end
 
 -- rapikan hak rokade & en-passant (pos.arr, pos.turn, pos.castle, pos.ep)
 local function normalize(pos)
     local a = pos.arr
     local c = pos.castle
-    if not (a[5] == 6 and a[8] == 4)   then c = bit32.band(c, 14) end
-    if not (a[5] == 6 and a[1] == 4)   then c = bit32.band(c, 13) end
-    if not (a[61] == 14 and a[64] == 12) then c = bit32.band(c, 11) end
-    if not (a[61] == 14 and a[57] == 12) then c = bit32.band(c, 7) end
+    if not (a[5] == 6 and a[8] == 4)   then c = band(c, 14) end
+    if not (a[5] == 6 and a[1] == 4)   then c = band(c, 13) end
+    if not (a[61] == 14 and a[64] == 12) then c = band(c, 11) end
+    if not (a[61] == 14 and a[57] == 12) then c = band(c, 7) end
     pos.castle = c
     local e = pos.ep or 0
     if e ~= 0 then
@@ -244,21 +265,19 @@ local function load(pos)
     computeDerived()
 end
 
--- hash posisi tanpa mengubah state engine
+-- hash posisi tanpa menyentuh state engine
 function E.prepare(pos)
-    local s1, s2, s3, s4, s5, s6, s7 = h1, h2, mgS, egS, phase, side, castle
-    local s8, s11 = ep, half
-    local s9, s10 = kingSq[1], kingSq[2]
-    local saved = {}
-    for sq = 1, 64 do saved[sq] = board[sq] end
-    local sc = {}
-    for p = 0, 15 do sc[p] = cnt[p] end
-    load(pos)
-    local k1, k2 = h1, h2
-    for sq = 1, 64 do board[sq] = saved[sq] end
-    for p = 0, 15 do cnt[p] = sc[p] end
-    h1, h2, mgS, egS, phase, side, castle, ep, half = s1, s2, s3, s4, s5, s6, s7, s8, s11
-    kingSq[1], kingSq[2] = s9, s10
+    normalize(pos)
+    local k1, k2 = 0, 0
+    local a = pos.arr
+    for sq = 1, 64 do
+        local p = a[sq]
+        if p ~= 0 then k1 = bxor(k1, zP1[p][sq]); k2 = bxor(k2, zP2[p][sq]) end
+    end
+    if pos.turn == 2 then k1 = bxor(k1, zS1); k2 = bxor(k2, zS2) end
+    k1 = bxor(k1, zC1[pos.castle]); k2 = bxor(k2, zC2[pos.castle])
+    local e = pos.ep
+    if e ~= 0 then k1 = bxor(k1, zE1[FILE[e]]); k2 = bxor(k2, zE2[FILE[e]]) end
     return k1, k2
 end
 
@@ -271,44 +290,68 @@ function E.setPosition(pos, hl1, hl2, n)
 end
 
 function E.getKey() return h1, h2 end
+
+-- cek konsistensi state inkremental (hash, skor, daftar bidak)
 function E.verify()
     local a1, a2, a3, a4, a5 = h1, h2, mgS, egS, phase
     local k1, k2 = kingSq[1], kingSq[2]
+    local cc = {}
+    for p = 0, 15 do cc[p] = 0 end
+    for sq = 1, 64 do local p = board[sq]; if p ~= 0 and p ~= 6 and p ~= 14 then cc[p] = cc[p] + 1 end end
+    for p = 1, 14 do
+        if p ~= 6 and p ~= 14 and p ~= 7 and p ~= 8 then
+            if cnt[p] ~= cc[p] then return false, "cnt " .. p end
+            for i = 1, cnt[p] do
+                local sq = PL[p][i]
+                if board[sq] ~= p or PI[sq] ~= i then return false, "list " .. p end
+            end
+        end
+    end
+    if board[kingSq[1]] ~= 6 or board[kingSq[2]] ~= 14 then return false, "king" end
     computeDerived()
-    return a1 == h1 and a2 == h2 and a3 == mgS and a4 == egS and a5 == phase and k1 == kingSq[1] and k2 == kingSq[2]
+    local ok = a1 == h1 and a2 == h2 and a3 == mgS and a4 == egS and a5 == phase and k1 == kingSq[1] and k2 == kingSq[2]
+    return ok, ok and "" or "hash/score"
 end
 
 -- ── serangan ──────────────────────────────────────────
 local function attacked(sq, by)
-    local pa = PAWN_ATT[3 - by][sq]
-    local pawn = (by == 1) and 1 or 9
-    for i = 1, #pa do if board[pa[i]] == pawn then return true end end
-    local kn = (by == 1) and 2 or 10
-    local t = KNIGHT_T[sq]
-    for i = 1, #t do if board[t[i]] == kn then return true end end
-    local kg = (by == 1) and 6 or 14
-    t = KING_T[sq]
-    for i = 1, #t do if board[t[i]] == kg then return true end end
-    local rk, bs, qn
-    if by == 1 then rk, bs, qn = 4, 3, 5 else rk, bs, qn = 12, 11, 13 end
+    local base = (by == 1) and 0 or 8
+    if cnt[base + 1] > 0 then
+        local pa = PAWN_ATT[3 - by][sq]
+        local pawn = base + 1
+        for i = 1, #pa do if board[pa[i]] == pawn then return true end end
+    end
+    if cnt[base + 2] > 0 then
+        local kn = base + 2
+        local t = KNIGHT_T[sq]
+        for i = 1, #t do if board[t[i]] == kn then return true end end
+    end
+    if KADJ[(sq - 1) * 64 + kingSq[by]] then return true end
+    local qn = cnt[base + 5]
     local rays = RAYS[sq]
-    for d = 1, 4 do
-        local ray = rays[d]
-        for i = 1, #ray do
-            local p = board[ray[i]]
-            if p ~= 0 then
-                if p == rk or p == qn then return true end
-                break
+    if cnt[base + 4] + qn > 0 then
+        local rk, qq = base + 4, base + 5
+        for d = 1, 4 do
+            local ray = rays[d]
+            for i = 1, #ray do
+                local p = board[ray[i]]
+                if p ~= 0 then
+                    if p == rk or p == qq then return true end
+                    break
+                end
             end
         end
     end
-    for d = 5, 8 do
-        local ray = rays[d]
-        for i = 1, #ray do
-            local p = board[ray[i]]
-            if p ~= 0 then
-                if p == bs or p == qn then return true end
-                break
+    if cnt[base + 3] + qn > 0 then
+        local bs, qq = base + 3, base + 5
+        for d = 5, 8 do
+            local ray = rays[d]
+            for i = 1, #ray do
+                local p = board[ray[i]]
+                if p ~= 0 then
+                    if p == bs or p == qq then return true end
+                    break
+                end
             end
         end
     end
@@ -323,43 +366,54 @@ local seeG, seeSq, seePc = create(40, 0), create(40, 0), create(40, 0)
 
 -- penyerang termurah warna c ke kotak `to` (kotak asalnya, atau 0)
 local function lva(to, c)
-    local pawn = (c == 1) and 1 or 9
-    local pa = PAWN_ATT[3 - c][to]
-    for i = 1, #pa do if board[pa[i]] == pawn then return pa[i] end end
-    local t = KNIGHT_T[to]
-    for i = 1, #t do if board[t[i]] == pawn + 1 then return t[i] end end
+    local base = (c == 1) and 0 or 8
+    local pawn = base + 1
+    if cnt[pawn] > 0 then
+        local pa = PAWN_ATT[3 - c][to]
+        for i = 1, #pa do if board[pa[i]] == pawn then return pa[i] end end
+    end
+    if cnt[base + 2] > 0 then
+        local t = KNIGHT_T[to]
+        for i = 1, #t do if board[t[i]] == base + 2 then return t[i] end end
+    end
     local rays = RAYS[to]
-    for d = 5, 8 do
-        local ray = rays[d]
-        for i = 1, #ray do
-            local p = board[ray[i]]
-            if p ~= 0 then if p == pawn + 2 then return ray[i] end break end
+    local qn = cnt[base + 5]
+    if cnt[base + 3] > 0 then
+        for d = 5, 8 do
+            local ray = rays[d]
+            for i = 1, #ray do
+                local p = board[ray[i]]
+                if p ~= 0 then if p == base + 3 then return ray[i] end break end
+            end
         end
     end
-    for d = 1, 4 do
-        local ray = rays[d]
-        for i = 1, #ray do
-            local p = board[ray[i]]
-            if p ~= 0 then if p == pawn + 3 then return ray[i] end break end
+    if cnt[base + 4] > 0 then
+        for d = 1, 4 do
+            local ray = rays[d]
+            for i = 1, #ray do
+                local p = board[ray[i]]
+                if p ~= 0 then if p == base + 4 then return ray[i] end break end
+            end
         end
     end
-    for d = 1, 8 do
-        local ray = rays[d]
-        for i = 1, #ray do
-            local p = board[ray[i]]
-            if p ~= 0 then if p == pawn + 4 then return ray[i] end break end
+    if qn > 0 then
+        for d = 1, 8 do
+            local ray = rays[d]
+            for i = 1, #ray do
+                local p = board[ray[i]]
+                if p ~= 0 then if p == base + 5 then return ray[i] end break end
+            end
         end
     end
-    t = KING_T[to]
-    for i = 1, #t do if board[t[i]] == pawn + 5 then return t[i] end end
+    if KADJ[(to - 1) * 64 + kingSq[c]] and board[kingSq[c]] == base + 6 then return kingSq[c] end
     return 0
 end
 
--- nilai bersih (cp) bagi sisi yang menangkap dari `from` ke `to`
-local function see(from, to)
+-- nilai bersih (cp) bagi sisi yang memindah `from` -> `to`.
+-- gain0 = nilai bidak yang dimakan (0 untuk langkah tenang)
+local function see(from, to, gain0)
     local mover = board[from]
-    local victim = board[to]
-    seeG[1] = (victim ~= 0) and SEEV[victim] or 100
+    seeG[1] = gain0
     local aVal = SEEV[mover]
     board[from] = 0
     seeSq[1] = from; seePc[1] = mover
@@ -369,7 +423,8 @@ local function see(from, to)
     while true do
         d = d + 1
         seeG[d + 1] = aVal - seeG[d]
-        if math.max(-seeG[d], seeG[d + 1]) < 0 then break end
+        local a, b = -seeG[d], seeG[d + 1]
+        if (a > b and a or b) < 0 then break end
         local sq = lva(to, color)
         if sq == 0 or d >= 30 then break end
         local p = board[sq]
@@ -381,12 +436,16 @@ local function see(from, to)
     for i = 1, nrem do board[seeSq[i]] = seePc[i] end
     local k = d - 1
     while k >= 1 do
-        seeG[k] = -math.max(-seeG[k], seeG[k + 1])
+        local a, b = -seeG[k], seeG[k + 1]
+        seeG[k] = -(a > b and a or b)
         k = k - 1
     end
     return seeG[1]
 end
-E.see = function(f, t) return see(f, t) end
+E.see = function(f, t)
+    local v = board[t]
+    return see(f, t, (v ~= 0) and SEEV[v] or 0)
+end
 
 -- ── make / unmake ─────────────────────────────────────
 local function makeMove(from, to, promo)
@@ -398,29 +457,41 @@ local function makeMove(from, to, promo)
     local us = side
     local t = TYPE[p]
 
-    h1 = bit32.bxor(h1, zC1[castle]); h2 = bit32.bxor(h2, zC2[castle])
+    h1 = bxor(h1, zC1[castle]); h2 = bxor(h2, zC2[castle])
     if ep ~= 0 then
         local fe = FILE[ep]
-        h1 = bit32.bxor(h1, zE1[fe]); h2 = bit32.bxor(h2, zE2[fe])
+        h1 = bxor(h1, zE1[fe]); h2 = bxor(h2, zE2[fe])
     end
 
     board[from] = 0
     local np = p
     if promo ~= 0 then np = promo + ((us == 1) and 0 or 8) end
-    h1 = bit32.bxor(h1, zP1[p][from]); h2 = bit32.bxor(h2, zP2[p][from])
+    h1 = bxor(h1, zP1[p][from]); h2 = bxor(h2, zP2[p][from])
     if cap ~= 0 then
-        h1 = bit32.bxor(h1, zP1[cap][to]); h2 = bit32.bxor(h2, zP2[cap][to])
+        h1 = bxor(h1, zP1[cap][to]); h2 = bxor(h2, zP2[cap][to])
         mgS = mgS - PSMG[cap][to]; egS = egS - PSEG[cap][to]
         phase = phase - PHW[cap]
-        cnt[cap] = cnt[cap] - 1
+        local lst = PL[cap]
+        local n = cnt[cap]
+        local i = PI[to]
+        local last = lst[n]
+        lst[i] = last; PI[last] = i; cnt[cap] = n - 1
     end
     board[to] = np
-    h1 = bit32.bxor(h1, zP1[np][to]); h2 = bit32.bxor(h2, zP2[np][to])
+    h1 = bxor(h1, zP1[np][to]); h2 = bxor(h2, zP2[np][to])
     mgS = mgS - PSMG[p][from] + PSMG[np][to]
     egS = egS - PSEG[p][from] + PSEG[np][to]
     if np ~= p then
         phase = phase + PHW[np]
-        cnt[p] = cnt[p] - 1; cnt[np] = cnt[np] + 1
+        local lst = PL[p]
+        local n = cnt[p]
+        local i = PI[from]
+        local last = lst[n]
+        lst[i] = last; PI[last] = i; cnt[p] = n - 1
+        n = cnt[np] + 1; cnt[np] = n; PL[np][n] = to; PI[to] = n
+    elseif t ~= 6 then
+        local i = PI[from]
+        PL[p][i] = to; PI[to] = i
     end
 
     local newEp = 0
@@ -437,9 +508,13 @@ local function makeMove(from, to, promo)
             local csq = (us == 1) and (to - 8) or (to + 8)
             local cp = board[csq]
             board[csq] = 0
-            h1 = bit32.bxor(h1, zP1[cp][csq]); h2 = bit32.bxor(h2, zP2[cp][csq])
+            h1 = bxor(h1, zP1[cp][csq]); h2 = bxor(h2, zP2[cp][csq])
             mgS = mgS - PSMG[cp][csq]; egS = egS - PSEG[cp][csq]
-            cnt[cp] = cnt[cp] - 1
+            local lst = PL[cp]
+            local n = cnt[cp]
+            local i = PI[csq]
+            local last = lst[n]
+            lst[i] = last; PI[last] = i; cnt[cp] = n - 1
         end
     else
         if cap ~= 0 then half = 0 else half = half + 1 end
@@ -451,22 +526,24 @@ local function makeMove(from, to, promo)
             if rf then
                 local rp = board[rf]
                 board[rf] = 0; board[rt] = rp
-                h1 = bit32.bxor(h1, bit32.bxor(zP1[rp][rf], zP1[rp][rt])); h2 = bit32.bxor(h2, bit32.bxor(zP2[rp][rf], zP2[rp][rt]))
+                local i = PI[rf]
+                PL[rp][i] = rt; PI[rt] = i
+                h1 = bxor(h1, bxor(zP1[rp][rf], zP1[rp][rt])); h2 = bxor(h2, bxor(zP2[rp][rf], zP2[rp][rt]))
                 mgS = mgS - PSMG[rp][rf] + PSMG[rp][rt]
                 egS = egS - PSEG[rp][rf] + PSEG[rp][rt]
             end
         end
     end
 
-    castle = bit32.band(castle, CM[from], CM[to])
-    h1 = bit32.bxor(h1, zC1[castle]); h2 = bit32.bxor(h2, zC2[castle])
+    castle = band(castle, CM[from], CM[to])
+    h1 = bxor(h1, zC1[castle]); h2 = bxor(h2, zC2[castle])
     ep = newEp
     if newEp ~= 0 then
         local fe = FILE[newEp]
-        h1 = bit32.bxor(h1, zE1[fe]); h2 = bit32.bxor(h2, zE2[fe])
+        h1 = bxor(h1, zE1[fe]); h2 = bxor(h2, zE2[fe])
     end
     side = 3 - us
-    h1 = bit32.bxor(h1, zS1); h2 = bit32.bxor(h2, zS2)
+    h1 = bxor(h1, zS1); h2 = bxor(h2, zS2)
     histH1[sp] = h1; histH2[sp] = h2
 end
 
@@ -477,21 +554,43 @@ local function unmakeMove(from, to, promo)
     local p = np
     if promo ~= 0 then
         p = (us == 1) and 1 or 9
-        cnt[np] = cnt[np] - 1; cnt[p] = cnt[p] + 1
+        local lst = PL[np]
+        local n = cnt[np]
+        local i = PI[to]
+        local last = lst[n]
+        lst[i] = last; PI[last] = i; cnt[np] = n - 1
+        n = cnt[p] + 1; cnt[p] = n; PL[p][n] = from; PI[from] = n
     end
     local t = TYPE[p]
     board[from] = p
+    if t ~= 6 and promo == 0 then
+        local i = PI[to]
+        PL[p][i] = from; PI[from] = i
+    end
     if t == 1 and cap == 0 and uEp[sp] ~= 0 and to == uEp[sp] and FILE[to] ~= FILE[from] then
         board[to] = 0
-        if us == 1 then board[to - 8] = 9; cnt[9] = cnt[9] + 1
-        else board[to + 8] = 1; cnt[1] = cnt[1] + 1 end
+        local csq, cp
+        if us == 1 then csq = to - 8; cp = 9 else csq = to + 8; cp = 1 end
+        board[csq] = cp
+        local n = cnt[cp] + 1
+        cnt[cp] = n; PL[cp][n] = csq; PI[csq] = n
     else
         board[to] = cap
-        if cap ~= 0 then cnt[cap] = cnt[cap] + 1 end
+        if cap ~= 0 then
+            local n = cnt[cap] + 1
+            cnt[cap] = n; PL[cap][n] = to; PI[to] = n
+        end
         if t == 6 then
             kingSq[us] = from
-            if to - from == 2 then board[to + 1] = board[to - 1]; board[to - 1] = 0
-            elseif from - to == 2 then board[to - 2] = board[to + 1]; board[to + 1] = 0 end
+            local rf, rt
+            if to - from == 2 then rf, rt = to - 1, to + 1
+            elseif from - to == 2 then rf, rt = to + 1, to - 2 end
+            if rf then
+                local rp = board[rf]
+                board[rf] = 0; board[rt] = rp
+                local i = PI[rf]
+                PL[rp][i] = rt; PI[rt] = i
+            end
         end
     end
     castle = uCastle[sp]; ep = uEp[sp]; half = uHalf[sp]
@@ -505,12 +604,12 @@ local function makeNull()
     uEp[sp] = ep; uHalf[sp] = half; uH1[sp] = h1; uH2[sp] = h2
     if ep ~= 0 then
         local fe = FILE[ep]
-        h1 = bit32.bxor(h1, zE1[fe]); h2 = bit32.bxor(h2, zE2[fe])
+        h1 = bxor(h1, zE1[fe]); h2 = bxor(h2, zE2[fe])
         ep = 0
     end
     half = half + 1
     side = 3 - side
-    h1 = bit32.bxor(h1, zS1); h2 = bit32.bxor(h2, zS2)
+    h1 = bxor(h1, zS1); h2 = bxor(h2, zS2)
     histH1[sp] = h1; histH2[sp] = h2
 end
 local function unmakeNull()
@@ -540,128 +639,192 @@ local function genMoves(ply, capsOnly)
     local n = 0
     local us = side
     local them = 3 - us
+    local base = (us == 1) and 0 or 8
 
-    for sq = 1, 64 do
-        local p = board[sq]
-        if p ~= 0 and COLOR[p] == us then
-            local t = TYPE[p]
-            if t == 1 then
-                if us == 1 then
-                    local f1 = sq + 8
-                    if board[f1] == 0 then
-                        if f1 >= 57 then n = addPromo(lf, lt, lp, n, sq, f1)
-                        elseif not capsOnly then
-                            n = n + 1; lf[n] = sq; lt[n] = f1; lp[n] = 0
-                            if sq <= 16 and board[sq + 16] == 0 then
-                                n = n + 1; lf[n] = sq; lt[n] = sq + 16; lp[n] = 0
-                            end
-                        end
-                    end
-                else
-                    local f1 = sq - 8
-                    if board[f1] == 0 then
-                        if f1 <= 8 then n = addPromo(lf, lt, lp, n, sq, f1)
-                        elseif not capsOnly then
-                            n = n + 1; lf[n] = sq; lt[n] = f1; lp[n] = 0
-                            if sq >= 49 and board[sq - 16] == 0 then
-                                n = n + 1; lf[n] = sq; lt[n] = sq - 16; lp[n] = 0
-                            end
-                        end
+    -- pion
+    local pc = base + 1
+    local lst = PL[pc]
+    local pat = PAWN_ATT[us]
+    for k = 1, cnt[pc] do
+        local sq = lst[k]
+        if us == 1 then
+            local f1 = sq + 8
+            if board[f1] == 0 then
+                if f1 >= 57 then n = addPromo(lf, lt, lp, n, sq, f1)
+                elseif not capsOnly then
+                    n = n + 1; lf[n] = sq; lt[n] = f1; lp[n] = 0
+                    if sq <= 16 and board[sq + 16] == 0 then
+                        n = n + 1; lf[n] = sq; lt[n] = sq + 16; lp[n] = 0
                     end
                 end
-                local pa = PAWN_ATT[us][sq]
-                for i = 1, #pa do
-                    local to = pa[i]
-                    local tp = board[to]
-                    if tp ~= 0 then
-                        if COLOR[tp] == them then
-                            if to >= 57 or to <= 8 then n = addPromo(lf, lt, lp, n, sq, to)
-                            else n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
-                        end
-                    elseif to == ep then
-                        n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0
+            end
+        else
+            local f1 = sq - 8
+            if board[f1] == 0 then
+                if f1 <= 8 then n = addPromo(lf, lt, lp, n, sq, f1)
+                elseif not capsOnly then
+                    n = n + 1; lf[n] = sq; lt[n] = f1; lp[n] = 0
+                    if sq >= 49 and board[sq - 16] == 0 then
+                        n = n + 1; lf[n] = sq; lt[n] = sq - 16; lp[n] = 0
                     end
                 end
-            elseif t == 2 then
-                local tt = KNIGHT_T[sq]
-                for i = 1, #tt do
-                    local to = tt[i]
+            end
+        end
+        local pa = pat[sq]
+        for i = 1, #pa do
+            local to = pa[i]
+            local tp = board[to]
+            if tp ~= 0 then
+                if COLOR[tp] == them then
+                    if to >= 57 or to <= 8 then n = addPromo(lf, lt, lp, n, sq, to)
+                    else n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
+                end
+            elseif to == ep then
+                n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0
+            end
+        end
+    end
+
+    -- kuda
+    pc = base + 2
+    lst = PL[pc]
+    for k = 1, cnt[pc] do
+        local sq = lst[k]
+        local tt = KNIGHT_T[sq]
+        for i = 1, #tt do
+            local to = tt[i]
+            local tp = board[to]
+            if tp == 0 then
+                if not capsOnly then n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
+            elseif COLOR[tp] == them then
+                n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0
+            end
+        end
+    end
+
+    -- gajah (5..8), benteng (1..4), ratu (1..8)
+    for t = 3, 5 do
+        pc = base + t
+        lst = PL[pc]
+        local d0, d1 = 1, 8
+        if t == 3 then d0 = 5 elseif t == 4 then d1 = 4 end
+        for k = 1, cnt[pc] do
+            local sq = lst[k]
+            local rays = RAYS[sq]
+            for d = d0, d1 do
+                local ray = rays[d]
+                for i = 1, #ray do
+                    local to = ray[i]
                     local tp = board[to]
                     if tp == 0 then
                         if not capsOnly then n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
-                    elseif COLOR[tp] == them then
-                        n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0
+                    else
+                        if COLOR[tp] == them then n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
+                        break
                     end
                 end
-            elseif t == 6 then
-                local tt = KING_T[sq]
-                for i = 1, #tt do
-                    local to = tt[i]
-                    local tp = board[to]
-                    if tp == 0 then
-                        if not capsOnly then n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
-                    elseif COLOR[tp] == them then
-                        n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0
-                    end
-                end
-                if not capsOnly then
-                    if us == 1 and sq == 5 then
-                        if bit32.band(castle, 1) ~= 0 and board[6] == 0 and board[7] == 0
-                            and not attacked(5, 2) and not attacked(6, 2) then
-                            n = n + 1; lf[n] = 5; lt[n] = 7; lp[n] = 0
-                        end
-                        if bit32.band(castle, 2) ~= 0 and board[4] == 0 and board[3] == 0 and board[2] == 0
-                            and not attacked(5, 2) and not attacked(4, 2) then
-                            n = n + 1; lf[n] = 5; lt[n] = 3; lp[n] = 0
-                        end
-                    elseif us == 2 and sq == 61 then
-                        if bit32.band(castle, 4) ~= 0 and board[62] == 0 and board[63] == 0
-                            and not attacked(61, 1) and not attacked(62, 1) then
-                            n = n + 1; lf[n] = 61; lt[n] = 63; lp[n] = 0
-                        end
-                        if bit32.band(castle, 8) ~= 0 and board[60] == 0 and board[59] == 0 and board[58] == 0
-                            and not attacked(61, 1) and not attacked(60, 1) then
-                            n = n + 1; lf[n] = 61; lt[n] = 59; lp[n] = 0
-                        end
-                    end
-                end
-            else
-                local d0, d1 = 1, 8
-                if t == 3 then d0 = 5 elseif t == 4 then d1 = 4 end
-                local rays = RAYS[sq]
-                for d = d0, d1 do
-                    local ray = rays[d]
-                    for i = 1, #ray do
-                        local to = ray[i]
-                        local tp = board[to]
-                        if tp == 0 then
-                            if not capsOnly then n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
-                        else
-                            if COLOR[tp] == them then n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
-                            break
-                        end
-                    end
-                end
+            end
+        end
+    end
+
+    -- raja
+    local sq = kingSq[us]
+    local tt = KING_T[sq]
+    for i = 1, #tt do
+        local to = tt[i]
+        local tp = board[to]
+        if tp == 0 then
+            if not capsOnly then n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0 end
+        elseif COLOR[tp] == them then
+            n = n + 1; lf[n] = sq; lt[n] = to; lp[n] = 0
+        end
+    end
+    if not capsOnly then
+        if us == 1 and sq == 5 then
+            if band(castle, 1) ~= 0 and board[6] == 0 and board[7] == 0
+                and not attacked(5, 2) and not attacked(6, 2) then
+                n = n + 1; lf[n] = 5; lt[n] = 7; lp[n] = 0
+            end
+            if band(castle, 2) ~= 0 and board[4] == 0 and board[3] == 0 and board[2] == 0
+                and not attacked(5, 2) and not attacked(4, 2) then
+                n = n + 1; lf[n] = 5; lt[n] = 3; lp[n] = 0
+            end
+        elseif us == 2 and sq == 61 then
+            if band(castle, 4) ~= 0 and board[62] == 0 and board[63] == 0
+                and not attacked(61, 1) and not attacked(62, 1) then
+                n = n + 1; lf[n] = 61; lt[n] = 63; lp[n] = 0
+            end
+            if band(castle, 8) ~= 0 and board[60] == 0 and board[59] == 0 and board[58] == 0
+                and not attacked(61, 1) and not attacked(60, 1) then
+                n = n + 1; lf[n] = 61; lt[n] = 59; lp[n] = 0
             end
         end
     end
     return n
 end
 
+-- daftar langkah legal di posisi saat ini
+function E.legalMoves()
+    local out = {}
+    local us = side
+    local n = genMoves(0, false)
+    for i = 1, n do
+        local f, t, pr = LF[0][i], LT[0][i], LP[0][i]
+        makeMove(f, t, pr)
+        local ok = not attacked(kingSq[us], 3 - us)
+        unmakeMove(f, t, pr)
+        if ok then out[#out + 1] = { f = f, t = t, p = pr } end
+    end
+    return out
+end
+function E.inCheck() return attacked(kingSq[side], 3 - side) end
+
+E._make = function(f, t, p) makeMove(f, t, p) end
+E._unmake = function(f, t, p) unmakeMove(f, t, p) end
+
+-- perft untuk pengujian
+function E.perft(depth)
+    if depth == 0 then return 1 end
+    local total = 0
+    local us = side
+    local n = genMoves(depth, false)
+    local lf, lt, lp = LF[depth], LT[depth], LP[depth]
+    for i = 1, n do
+        makeMove(lf[i], lt[i], lp[i])
+        if not attacked(kingSq[us], 3 - us) then
+            total = total + E.perft(depth - 1)
+        end
+        unmakeMove(lf[i], lt[i], lp[i])
+    end
+    return total
+end
+
 -- ── evaluasi ──────────────────────────────────────────
 local wCnt, bCnt = create(10, 0), create(10, 0)
 local wMin, bMax = create(10, 9), create(10, 0)
-local wpf, wpr, bpf, bpr = {}, {}, {}, {}
+local paW, paB = create(64, 0), create(64, 0)       -- kotak diserang pion putih / hitam
 local zoneW, zoneB = create(64, 0), create(64, 0)
 local stamp = 0
 local PASS_MG = { 0, 5, 10, 20, 35, 60, 100, 0 }
 local PASS_EG = { 0, 10, 20, 40, 70, 120, 200, 0 }
+local CONN_MG = { 0, 0, 2, 4, 7, 14, 26, 0 }
+local CONN_EG = { 0, 0, 3, 5, 10, 20, 38, 0 }
 local ATT_W = { 0, 2, 2, 3, 5, 0 }
-local CORNER = {}
+local THR_MG = { 0, 18, 18, 28, 35 }
+local THR_EG = { 0, 14, 14, 20, 25 }
+local TEMPO = 10
+local LAZY = 240
+-- cache evaluasi (kunci = hash posisi); hanya hasil penuh yang disimpan
+local EC_BITS = 17
+local EC_MASK = 2 ^ EC_BITS - 1
+local ecK, ecV = create(2 ^ EC_BITS, 0), create(2 ^ EC_BITS, 0)
+local SQCOL, CORNER = {}, {}
 for sq = 1, 64 do
     local f, r = FILE[sq], RANK[sq]
+    SQCOL[sq] = (f + r) % 2                      -- 0 = gelap (a1), 1 = terang
     CORNER[sq] = 6 - (math.min(f - 1, 8 - f) + math.min(r - 1, 8 - r))
 end
+local abs, max, min = math.abs, math.max, math.min
 
 local function kingShield(ksq, c)
     local f, r = FILE[ksq], RANK[ksq]
@@ -692,179 +855,402 @@ local function kingShield(ksq, c)
     return score
 end
 
-local function evaluate()
+-- alpha/beta opsional: bila diberikan, evaluasi "malas" (hanya materi+PST)
+-- dipakai kalau posisi jelas jauh di luar jendela.
+local function evaluate(alpha, beta)
+    local ph = phase
+    if ph > 24 then ph = 24 end
     local mg, eg = mgS, egS
-    stamp = stamp + 1
-    for f = 1, 10 do wCnt[f] = 0; bCnt[f] = 0; wMin[f] = 9; bMax[f] = 0 end
-    local nw, nb = 0, 0
-    for sq = 9, 56 do
-        local p = board[sq]
-        if p == 1 then
-            local f, r = FILE[sq] + 1, RANK[sq]
-            wCnt[f] = wCnt[f] + 1
-            if r < wMin[f] then wMin[f] = r end
-            nw = nw + 1; wpf[nw] = f; wpr[nw] = r
-        elseif p == 9 then
-            local f, r = FILE[sq] + 1, RANK[sq]
-            bCnt[f] = bCnt[f] + 1
-            if r > bMax[f] then bMax[f] = r end
-            nb = nb + 1; bpf[nb] = f; bpr[nb] = r
-        end
+    if alpha and ph >= 6 then
+        local cheap = (mg * ph + eg * (24 - ph)) // 24
+        if side == 2 then cheap = -cheap end
+        cheap = cheap + TEMPO
+        if cheap - LAZY >= beta or cheap + LAZY <= alpha then return cheap end
     end
-    -- pion putih
+
+    local eci = band(h1, EC_MASK) + 1
+    if ecK[eci] == h2 then return ecV[eci] end
+
+    stamp = stamp + 1
+    local st = stamp
+    for f = 1, 10 do wCnt[f] = 0; bCnt[f] = 0; wMin[f] = 9; bMax[f] = 0 end
+    local wpl, bpl = PL[1], PL[9]
+    local nw, nb = cnt[1], cnt[9]
+    local pat1, pat2 = PAWN_ATT[1], PAWN_ATT[2]
+    local wPawnCol0, wPawnCol1, bPawnCol0, bPawnCol1 = 0, 0, 0, 0
     for i = 1, nw do
-        local f, r = wpf[i], wpr[i]
-        if bMax[f - 1] <= r and bMax[f] <= r and bMax[f + 1] <= r then
-            mg = mg + PASS_MG[r]; eg = eg + PASS_EG[r]
-        end
-        if wCnt[f - 1] == 0 and wCnt[f + 1] == 0 then mg = mg - 12; eg = eg - 18 end
+        local sq = wpl[i]
+        local f, r = FILE[sq] + 1, RANK[sq]
+        wCnt[f] = wCnt[f] + 1
+        if r < wMin[f] then wMin[f] = r end
+        local a = pat1[sq]
+        for j = 1, #a do paW[a[j]] = st end
+        if SQCOL[sq] == 0 then wPawnCol0 = wPawnCol0 + 1 else wPawnCol1 = wPawnCol1 + 1 end
     end
     for i = 1, nb do
-        local f, r = bpf[i], bpr[i]
-        if wMin[f - 1] >= r and wMin[f] >= r and wMin[f + 1] >= r then
-            local rr = 9 - r
-            mg = mg - PASS_MG[rr]; eg = eg - PASS_EG[rr]
-        end
-        if bCnt[f - 1] == 0 and bCnt[f + 1] == 0 then mg = mg + 12; eg = eg + 18 end
-    end
-    for f = 2, 9 do
-        if wCnt[f] > 1 then mg = mg - 10 * (wCnt[f] - 1); eg = eg - 20 * (wCnt[f] - 1) end
-        if bCnt[f] > 1 then mg = mg + 10 * (bCnt[f] - 1); eg = eg + 20 * (bCnt[f] - 1) end
+        local sq = bpl[i]
+        local f, r = FILE[sq] + 1, RANK[sq]
+        bCnt[f] = bCnt[f] + 1
+        if r > bMax[f] then bMax[f] = r end
+        local a = pat2[sq]
+        for j = 1, #a do paB[a[j]] = st end
+        if SQCOL[sq] == 0 then bPawnCol0 = bPawnCol0 + 1 else bPawnCol1 = bPawnCol1 + 1 end
     end
 
-    -- zona raja
     local wk, bk = kingSq[1], kingSq[2]
-    zoneW[wk] = stamp
-    local kt = KING_T[wk]
-    for i = 1, #kt do zoneW[kt[i]] = stamp end
-    zoneB[bk] = stamp
-    kt = KING_T[bk]
-    for i = 1, #kt do zoneB[kt[i]] = stamp end
+    local wkf, wkr, bkf, bkr = FILE[wk], RANK[wk], FILE[bk], RANK[bk]
+    local pieceless = (cnt[2] + cnt[3] + cnt[4] + cnt[5] + cnt[10] + cnt[11] + cnt[12] + cnt[13]) == 0
+    local wUn, bUn = false, false
 
-    local uW, aW, uB, aB = 0, 0, 0, 0     -- serangan putih ke raja hitam, dan sebaliknya
-    for sq = 1, 64 do
-        local p = board[sq]
-        if p ~= 0 then
-            local t = TYPE[p]
-            if t >= 2 and t <= 5 then
-                local c = COLOR[p]
-                local zone = (c == 1) and zoneB or zoneW
-                local mob, hits = 0, 0
-                if t == 2 then
-                    local tt = KNIGHT_T[sq]
-                    for i = 1, #tt do
-                        local to = tt[i]
-                        local q = board[to]
-                        if q == 0 or COLOR[q] ~= c then
-                            mob = mob + 1
-                            if zone[to] == stamp then hits = hits + 1 end
-                        end
-                    end
-                else
-                    local d0, d1 = 1, 8
-                    if t == 3 then d0 = 5 elseif t == 4 then d1 = 4 end
-                    local rays = RAYS[sq]
-                    for d = d0, d1 do
-                        local ray = rays[d]
-                        for i = 1, #ray do
-                            local to = ray[i]
-                            local q = board[to]
-                            if q == 0 then
-                                mob = mob + 1
-                                if zone[to] == stamp then hits = hits + 1 end
-                            else
-                                if COLOR[q] ~= c then
-                                    mob = mob + 1
-                                    if zone[to] == stamp then hits = hits + 1 end
-                                end
-                                break
-                            end
-                        end
-                    end
+    -- pion putih
+    for i = 1, nw do
+        local sq = wpl[i]
+        local ff, r = FILE[sq], RANK[sq]
+        local f = ff + 1
+        if bMax[f - 1] <= r and bMax[f] <= r and bMax[f + 1] <= r then
+            local bm, be = PASS_MG[r], PASS_EG[r]
+            local stop = sq + 8
+            if board[stop] ~= 0 then bm = bm // 2; be = be // 2 end
+            if r >= 4 then
+                local sr = r + 1
+                local de = max(abs(ff - bkf), abs(sr - bkr))
+                local dm = max(abs(ff - wkf), abs(sr - wkr))
+                be = be + (de * 4 - dm * 2) * (r - 3)
+            end
+            mg = mg + bm; eg = eg + be
+            if pieceless and not wUn then
+                local clear = true
+                for s = stop, 56 + ff, 8 do
+                    if board[s] ~= 0 then clear = false; break end
                 end
-                local mM, mE
-                if t == 2 then mM = (mob - 4) * 4; mE = (mob - 4) * 4
-                elseif t == 3 then mM = (mob - 6) * 3; mE = (mob - 6) * 4
-                elseif t == 4 then mM = (mob - 7) * 2; mE = (mob - 7) * 4
-                else mM = (mob - 13); mE = (mob - 13) * 2 end
-                local bm, be = 0, 0
-                if t == 4 then
-                    local f = FILE[sq] + 1
-                    local own = (c == 1) and wCnt[f] or bCnt[f]
-                    local opp = (c == 1) and bCnt[f] or wCnt[f]
-                    if own == 0 then
-                        if opp == 0 then bm = 25; be = 15 else bm = 12; be = 10 end
-                    end
-                    local r = RANK[sq]
-                    if (c == 1 and r == 7) or (c == 2 and r == 2) then bm = bm + 10; be = be + 20 end
-                elseif t == 2 then
-                    local ff, r = FILE[sq], RANK[sq]
-                    local f = ff + 1
-                    if c == 1 then
-                        if r >= 4 and r <= 6 and bMax[f - 1] <= r and bMax[f + 1] <= r
-                            and ((ff > 1 and board[sq - 9] == 1) or (ff < 8 and board[sq - 7] == 1)) then
-                            bm = 18; be = 8
-                        end
-                    else
-                        if r >= 3 and r <= 5 and wMin[f - 1] >= r and wMin[f + 1] >= r
-                            and ((ff > 1 and board[sq + 7] == 9) or (ff < 8 and board[sq + 9] == 9)) then
-                            bm = 18; be = 8
-                        end
-                    end
+                if clear then
+                    local P = 8 - r
+                    if r == 2 then P = 5 end
+                    local D = max(abs(ff - bkf), 8 - bkr)
+                    if D > P + ((side == 2) and 1 or 0) then wUn = true end
                 end
-                if hits > 0 then
-                    if c == 1 then uW = uW + ATT_W[t] + hits; aW = aW + 1
-                    else uB = uB + ATT_W[t] + hits; aB = aB + 1 end
-                end
-                if c == 1 then mg = mg + mM + bm; eg = eg + mE + be
-                else mg = mg - mM - bm; eg = eg - mE - be end
             end
         end
+        if wCnt[f - 1] == 0 and wCnt[f + 1] == 0 then mg = mg - 12; eg = eg - 18 end
+        if (ff > 1 and (board[sq - 9] == 1 or board[sq - 1] == 1))
+            or (ff < 8 and (board[sq - 7] == 1 or board[sq + 1] == 1)) then
+            mg = mg + CONN_MG[r]; eg = eg + CONN_EG[r]
+        end
+    end
+    -- pion hitam
+    for i = 1, nb do
+        local sq = bpl[i]
+        local ff, r = FILE[sq], RANK[sq]
+        local f = ff + 1
+        local rr = 9 - r
+        if wMin[f - 1] >= r and wMin[f] >= r and wMin[f + 1] >= r then
+            local bm, be = PASS_MG[rr], PASS_EG[rr]
+            local stop = sq - 8
+            if board[stop] ~= 0 then bm = bm // 2; be = be // 2 end
+            if rr >= 4 then
+                local sr = r - 1
+                local de = max(abs(ff - wkf), abs(sr - wkr))
+                local dm = max(abs(ff - bkf), abs(sr - bkr))
+                be = be + (de * 4 - dm * 2) * (rr - 3)
+            end
+            mg = mg - bm; eg = eg - be
+            if pieceless and not bUn then
+                local clear = true
+                for s = stop, ff, -8 do
+                    if board[s] ~= 0 then clear = false; break end
+                end
+                if clear then
+                    local P = r - 1
+                    if r == 7 then P = 5 end
+                    local D = max(abs(ff - wkf), wkr - 1)
+                    if D > P + ((side == 1) and 1 or 0) then bUn = true end
+                end
+            end
+        end
+        if bCnt[f - 1] == 0 and bCnt[f + 1] == 0 then mg = mg + 12; eg = eg + 18 end
+        if (ff > 1 and (board[sq + 7] == 9 or board[sq - 1] == 9))
+            or (ff < 8 and (board[sq + 9] == 9 or board[sq + 1] == 9)) then
+            mg = mg - CONN_MG[rr]; eg = eg - CONN_EG[rr]
+        end
+    end
+    for f = 2, 9 do
+        local c = wCnt[f]
+        if c > 1 then mg = mg - 10 * (c - 1); eg = eg - 20 * (c - 1) end
+        c = bCnt[f]
+        if c > 1 then mg = mg + 10 * (c - 1); eg = eg + 20 * (c - 1) end
+    end
+    if wUn and not bUn then eg = eg + 700 elseif bUn and not wUn then eg = eg - 700 end
+
+    -- zona raja
+    zoneW[wk] = st
+    local kt = KING_T[wk]
+    for i = 1, #kt do zoneW[kt[i]] = st end
+    zoneB[bk] = st
+    kt = KING_T[bk]
+    for i = 1, #kt do zoneB[kt[i]] = st end
+
+    local aWu, aWn, aBu, aBn = 0, 0, 0, 0
+    for c = 1, 2 do
+        local base = (c == 1) and 0 or 8
+        local zone = (c == 1) and zoneB or zoneW
+        local opa = (c == 1) and paB or paW
+        local ownC = (c == 1) and wCnt or bCnt
+        local oppC = (c == 1) and bCnt or wCnt
+        local pm, pe, au, an = 0, 0, 0, 0
+
+        -- kuda
+        local lst = PL[base + 2]
+        for k = 1, cnt[base + 2] do
+            local sq = lst[k]
+            local tt = KNIGHT_T[sq]
+            local mob, hits = 0, 0
+            for i = 1, #tt do
+                local to = tt[i]
+                local q = board[to]
+                if q == 0 or COLOR[q] ~= c then
+                    if opa[to] ~= st then mob = mob + 1 end
+                    if zone[to] == st then hits = hits + 1 end
+                end
+            end
+            pm = pm + (mob - 3) * 4; pe = pe + (mob - 3) * 4
+            local ff, r = FILE[sq], RANK[sq]
+            local f = ff + 1
+            if c == 1 then
+                if r >= 4 and r <= 6 and bMax[f - 1] <= r and bMax[f + 1] <= r
+                    and ((ff > 1 and board[sq - 9] == 1) or (ff < 8 and board[sq - 7] == 1)) then
+                    pm = pm + 18; pe = pe + 8
+                end
+            else
+                if r >= 3 and r <= 5 and wMin[f - 1] >= r and wMin[f + 1] >= r
+                    and ((ff > 1 and board[sq + 7] == 9) or (ff < 8 and board[sq + 9] == 9)) then
+                    pm = pm + 18; pe = pe + 8
+                end
+            end
+            if opa[sq] == st then pm = pm - THR_MG[2]; pe = pe - THR_EG[2] end
+            if hits > 0 then au = au + ATT_W[2] + hits; an = an + 1 end
+        end
+
+        -- gajah
+        lst = PL[base + 3]
+        for k = 1, cnt[base + 3] do
+            local sq = lst[k]
+            local rays = RAYS[sq]
+            local mob, hits = 0, 0
+            for d = 5, 8 do
+                local ray = rays[d]
+                for i = 1, #ray do
+                    local to = ray[i]
+                    local q = board[to]
+                    if q == 0 then
+                        if opa[to] ~= st then mob = mob + 1 end
+                        if zone[to] == st then hits = hits + 1 end
+                    else
+                        if COLOR[q] ~= c then
+                            if opa[to] ~= st then mob = mob + 1 end
+                            if zone[to] == st then hits = hits + 1 end
+                        end
+                        break
+                    end
+                end
+            end
+            pm = pm + (mob - 5) * 3; pe = pe + (mob - 5) * 4
+            -- gajah buruk: pion sendiri di warna kotak yang sama
+            local sameCol
+            if SQCOL[sq] == 0 then sameCol = (c == 1) and wPawnCol0 or bPawnCol0
+            else sameCol = (c == 1) and wPawnCol1 or bPawnCol1 end
+            pm = pm - 2 * sameCol; pe = pe - 4 * sameCol
+            if opa[sq] == st then pm = pm - THR_MG[3]; pe = pe - THR_EG[3] end
+            if hits > 0 then au = au + ATT_W[3] + hits; an = an + 1 end
+        end
+
+        -- benteng
+        lst = PL[base + 4]
+        for k = 1, cnt[base + 4] do
+            local sq = lst[k]
+            local rays = RAYS[sq]
+            local mob, hits = 0, 0
+            for d = 1, 4 do
+                local ray = rays[d]
+                for i = 1, #ray do
+                    local to = ray[i]
+                    local q = board[to]
+                    if q == 0 then
+                        if opa[to] ~= st then mob = mob + 1 end
+                        if zone[to] == st then hits = hits + 1 end
+                    else
+                        if COLOR[q] ~= c then
+                            if opa[to] ~= st then mob = mob + 1 end
+                            if zone[to] == st then hits = hits + 1 end
+                        end
+                        break
+                    end
+                end
+            end
+            pm = pm + (mob - 6) * 2; pe = pe + (mob - 6) * 4
+            local f = FILE[sq] + 1
+            if ownC[f] == 0 then
+                if oppC[f] == 0 then pm = pm + 25; pe = pe + 15 else pm = pm + 12; pe = pe + 10 end
+            end
+            local r = RANK[sq]
+            if (c == 1 and r == 7) or (c == 2 and r == 2) then pm = pm + 10; pe = pe + 20 end
+            if opa[sq] == st then pm = pm - THR_MG[4]; pe = pe - THR_EG[4] end
+            if hits > 0 then au = au + ATT_W[4] + hits; an = an + 1 end
+        end
+
+        -- ratu
+        lst = PL[base + 5]
+        for k = 1, cnt[base + 5] do
+            local sq = lst[k]
+            local rays = RAYS[sq]
+            local mob, hits = 0, 0
+            for d = 1, 8 do
+                local ray = rays[d]
+                for i = 1, #ray do
+                    local to = ray[i]
+                    local q = board[to]
+                    if q == 0 then
+                        if opa[to] ~= st then mob = mob + 1 end
+                        if zone[to] == st then hits = hits + 1 end
+                    else
+                        if COLOR[q] ~= c then
+                            if opa[to] ~= st then mob = mob + 1 end
+                            if zone[to] == st then hits = hits + 1 end
+                        end
+                        break
+                    end
+                end
+            end
+            pm = pm + (mob - 11); pe = pe + (mob - 11) * 2
+            if opa[sq] == st then pm = pm - THR_MG[5]; pe = pe - THR_EG[5] end
+            if hits > 0 then au = au + ATT_W[5] + hits; an = an + 1 end
+        end
+
+        if c == 1 then mg = mg + pm; eg = eg + pe; aWu, aWn = au, an
+        else mg = mg - pm; eg = eg - pe; aBu, aBn = au, an end
     end
 
     -- pasangan gajah
     if cnt[3] >= 2 then mg = mg + 30; eg = eg + 45 end
     if cnt[11] >= 2 then mg = mg - 30; eg = eg - 45 end
 
-    -- keamanan raja (mg saja)
-    local dW, dB = 0, 0   -- bahaya untuk raja putih (dB: oleh hitam) / raja hitam
-    if aB >= 2 then dW = math.min(500, uB * uB / 3) elseif aB == 1 then dW = uB end
-    if aW >= 2 then dB = math.min(500, uW * uW / 3) elseif aW == 1 then dB = uW end
+    -- keamanan raja (mg saja); tanpa ratu penyerang bahayanya jauh berkurang
+    local dW, dB = 0, 0
+    if aBn >= 2 then dW = min(500, aBu * aBu // 3) elseif aBn == 1 then dW = aBu end
+    if aWn >= 2 then dB = min(500, aWu * aWu // 3) elseif aWn == 1 then dB = aWu end
+    if cnt[13] == 0 then dW = dW // 2 end
+    if cnt[5] == 0 then dB = dB // 2 end
     mg = mg - dW + dB
     mg = mg + kingShield(wk, 1) - kingShield(bk, 2)
 
-    -- mop-up: raja lawan tinggal sendiri
-    if egS > 300 and cnt[10] + cnt[11] + cnt[12] + cnt[13] == 0 then
-        local dist = math.abs(FILE[wk] - FILE[bk]) + math.abs(RANK[wk] - RANK[bk])
-        eg = eg + 10 * CORNER[bk] + 5 * (14 - dist)
-    elseif egS < -300 and cnt[2] + cnt[3] + cnt[4] + cnt[5] == 0 then
-        local dist = math.abs(FILE[wk] - FILE[bk]) + math.abs(RANK[wk] - RANK[bk])
-        eg = eg - 10 * CORNER[wk] - 5 * (14 - dist)
+    -- mop-up: raja lawan tinggal sendiri (KBN diarahkan ke sudut sewarna gajah)
+    if egS > 300 and (cnt[9] + cnt[10] + cnt[11] + cnt[12] + cnt[13]) == 0 then
+        local dist = abs(wkf - bkf) + abs(wkr - bkr)
+        if cnt[2] == 1 and cnt[3] == 1 and cnt[1] + cnt[4] + cnt[5] == 0 then
+            local D
+            if SQCOL[PL[3][1]] == 0 then D = min((bkf - 1) + (bkr - 1), (8 - bkf) + (8 - bkr))
+            else D = min((8 - bkf) + (bkr - 1), (bkf - 1) + (8 - bkr)) end
+            eg = eg + 40 * (7 - D) + 12 * (14 - dist)
+        else
+            eg = eg + 10 * CORNER[bk] + 5 * (14 - dist)
+        end
+    elseif egS < -300 and (cnt[1] + cnt[2] + cnt[3] + cnt[4] + cnt[5]) == 0 then
+        local dist = abs(wkf - bkf) + abs(wkr - bkr)
+        if cnt[10] == 1 and cnt[11] == 1 and cnt[9] + cnt[12] + cnt[13] == 0 then
+            local D
+            if SQCOL[PL[11][1]] == 0 then D = min((wkf - 1) + (wkr - 1), (8 - wkf) + (8 - wkr))
+            else D = min((8 - wkf) + (wkr - 1), (wkf - 1) + (8 - wkr)) end
+            eg = eg - 40 * (7 - D) - 12 * (14 - dist)
+        else
+            eg = eg - 10 * CORNER[wk] - 5 * (14 - dist)
+        end
     end
 
-    local ph = phase
-    if ph > 24 then ph = 24 end
+    -- kecenderungan remis di endgame (mengecilkan eg)
+    if eg > 0 then
+        if cnt[1] == 0 then
+            local sN = 320 * cnt[2] + 330 * cnt[3] + 500 * cnt[4] + 950 * cnt[5]
+            local wN = 320 * cnt[10] + 330 * cnt[11] + 500 * cnt[12] + 950 * cnt[13]
+            if sN - wN <= 350 and wN > 0 then eg = eg // 8 end
+        end
+    elseif eg < 0 then
+        if cnt[9] == 0 then
+            local sN = 320 * cnt[10] + 330 * cnt[11] + 500 * cnt[12] + 950 * cnt[13]
+            local wN = 320 * cnt[2] + 330 * cnt[3] + 500 * cnt[4] + 950 * cnt[5]
+            if sN - wN <= 350 and wN > 0 then eg = eg // 8 end
+        end
+    end
+    if cnt[3] == 1 and cnt[11] == 1 and cnt[2] + cnt[4] + cnt[5] + cnt[10] + cnt[12] + cnt[13] == 0
+        and SQCOL[PL[3][1]] ~= SQCOL[PL[11][1]] then
+        eg = eg // 2
+    end
+
     local raw = mg * ph + eg * (24 - ph)
     if side == 2 then raw = -raw end
-    return math.floor(raw / 24) + 10
+    local res = raw // 24 + TEMPO
+    ecK[eci] = h2; ecV[eci] = res
+    return res
 end
 E.evaluate = function() return evaluate() end
 
 -- ── TT, killer, history ───────────────────────────────
-local TT_SIZE = 262144
-local ttK, ttD, ttF, ttS, ttM = create(TT_SIZE, 0), create(TT_SIZE, -1), create(TT_SIZE, 0), create(TT_SIZE, 0), create(TT_SIZE, 0)
+-- TT: 2 slot per bucket, 3 array (kunci-cek, data terpak, skor)
+-- data = langkah(15 bit) + kedalaman*2^15 (7 bit) + flag*2^22 (2 bit) + usia*2^24 (3 bit)
+local TT_BITS = 19
+local TT_ENTRIES = 2 ^ TT_BITS
+local TT_MASK = TT_ENTRIES // 2 - 1
+local ttK, ttA, ttS = create(TT_ENTRIES, 0), create(TT_ENTRIES, 0), create(TT_ENTRIES, 0)
 local TT_EXACT, TT_LOWER, TT_UPPER = 1, 2, 3
+local ttGen = 0
+
 local K1, K2 = create(130, 0), create(130, 0)
-local PF, PT = create(130, 0), create(130, 0)   -- langkah sebelumnya per ply
-local CMV = create(4160, 0)                      -- countermove
+local MFR, MTO, MPC = create(130, 0), create(130, 0), create(130, 0)   -- langkah yang mengantar ke ply berikutnya
+local SE = create(132, -INF)                                              -- evaluasi statis per ply
+SE[0] = -INF
+local CMV = create(4160, 0)                                               -- countermove
 local HIST = { create(4160, 0), create(4160, 0) }
-local QF, QT = {}, {}
-for i = 0, 130 do QF[i] = create(256, 0); QT[i] = create(256, 0) end
+local CMH = create(15 * 64 * 1024 + 1024, 0)                              -- continuation history (1 ply)
+local QF, QT, QP = {}, {}, {}
+for i = 0, 130 do QF[i] = create(256, 0); QT[i] = create(256, 0); QP[i] = create(256, 0) end
 
 local LMR = {}
 for d = 1, 64 do
     LMR[d] = {}
     for m = 1, 64 do LMR[d][m] = math.floor(0.6 + math.log(d) * math.log(m) / 2.2) end
+end
+local LMP_IMP, LMP_NOT = {}, {}
+for d = 1, 5 do LMP_IMP[d] = 4 + d * d; LMP_NOT[d] = 3 + (d * d) // 2 end
+
+local function ttSave(k1, k2, depth, flag, score, m, ply)
+    local base = band(k1, TT_MASK) * 2 + 1
+    local slot
+    if ttK[base] == k2 then slot = base
+    elseif ttK[base + 1] == k2 then slot = base + 1
+    else
+        local a1, a2 = ttA[base], ttA[base + 1]
+        local v1, v2
+        if a1 == 0 then v1 = -1000 else v1 = band(rshift(a1, 15), 127) - 4 * band(ttGen - band(rshift(a1, 24), 7), 7) end
+        if a2 == 0 then v2 = -1000 else v2 = band(rshift(a2, 15), 127) - 4 * band(ttGen - band(rshift(a2, 24), 7), 7) end
+        slot = (v1 <= v2) and base or (base + 1)
+    end
+    if ttK[slot] == k2 then
+        local a = ttA[slot]
+        local od = band(rshift(a, 15), 127)
+        if m == 0 then m = band(a, 0x7FFF) end
+        if flag ~= TT_EXACT and depth < od - 3 and band(rshift(a, 24), 7) == ttGen then
+            ttA[slot] = m + od * 32768 + band(rshift(a, 22), 3) * 4194304 + ttGen * 16777216
+            return
+        end
+    end
+    if score > MATE_BOUND then score = score + ply elseif score < -MATE_BOUND then score = score - ply end
+    ttK[slot] = k2
+    ttA[slot] = m + depth * 32768 + flag * 4194304 + ttGen * 16777216
+    ttS[slot] = score
+end
+
+local function histUpd(tbl, idx, bonus)
+    local v = tbl[idx]
+    local ab = bonus < 0 and -bonus or bonus
+    tbl[idx] = v + bonus - (v * ab) // 16384
 end
 
 -- ── kontrol waktu ─────────────────────────────────────
@@ -912,10 +1298,9 @@ local function drawScore(ply)
     return CONTEMPT
 end
 
-local function scoreMoves(ply, n, ttf, ttt, ttp, useKill, cm)
+-- skor urutan langkah (pencarian utama)
+local function scoreMoves(ply, n, ttf, ttt, ttp, k1, k2, cm, cmhBase)
     local lf, lt, lp, ls = LF[ply], LT[ply], LP[ply], LS[ply]
-    local k1, k2 = 0, 0
-    if useKill then k1 = K1[ply]; k2 = K2[ply] end
     local hist = HIST[side]
     for i = 1, n do
         local f, t, pr = lf[i], lt[i], lp[i]
@@ -923,25 +1308,59 @@ local function scoreMoves(ply, n, ttf, ttt, ttp, useKill, cm)
         local mover = board[f]
         local s
         if f == ttf and t == ttt and pr == ttp then
-            s = 3000000
+            s = 9000000
         elseif victim ~= 0 then
             local v, a = VO[victim], VO[mover]
-            if v >= a then s = 2000000 + 16 * v - a
+            if pr ~= 0 then
+                s = 8500000 + 16 * v - a
+            elseif v >= a then
+                s = 8000000 + 16 * v - a
             else
-                local sv = see(f, t)
-                if sv >= 0 then s = 2000000 + 16 * v - a else s = 1000000 + sv end
+                local sv = see(f, t, SEEV[victim])
+                if sv >= 0 then s = 8000000 + 16 * v - a else s = -2000000 + sv end
             end
-            if pr ~= 0 then s = s + 500000 end
         elseif pr ~= 0 then
-            s = 1900000 + pr
+            s = 7900000
         elseif TYPE[mover] == 1 and t == ep and FILE[t] ~= FILE[f] then
-            s = 2000000 + 15
+            s = 8000015
         else
             local key = f * 128 + t
-            if key == k1 then s = 1800000
-            elseif key == k2 then s = 1700000
-            elseif key == cm then s = 1600000
-            else s = hist[(f - 1) * 64 + t] end
+            if key == k1 then s = 7000000
+            elseif key == k2 then s = 6900000
+            elseif key == cm then s = 6800000
+            else
+                s = hist[(f - 1) * 64 + t]
+                if cmhBase >= 0 then s = s + CMH[cmhBase + mover * 64 + t - 1] end
+            end
+        end
+        ls[i] = s
+    end
+end
+
+-- skor urutan langkah (quiescence): tangkapan & promosi saja
+local function scoreMovesQ(ply, n, ttf, ttt, ttp)
+    local lf, lt, lp, ls = LF[ply], LT[ply], LP[ply], LS[ply]
+    for i = 1, n do
+        local f, t, pr = lf[i], lt[i], lp[i]
+        local victim = board[t]
+        local mover = board[f]
+        local s
+        if f == ttf and t == ttt and pr == ttp then
+            s = 9000000
+        elseif victim ~= 0 then
+            local v, a = VO[victim], VO[mover]
+            if pr ~= 0 then s = 8500000 + 16 * v - a
+            elseif v >= a then s = 8000000 + 16 * v - a
+            else
+                local sv = see(f, t, SEEV[victim])
+                if sv >= 0 then s = 8000000 + 16 * v - a else s = -2000000 + sv end
+            end
+        elseif pr ~= 0 then
+            s = 7900000
+        elseif TYPE[mover] == 1 and t == ep and FILE[t] ~= FILE[f] then
+            s = 8000015
+        else
+            s = 0       -- langkah tenang (hanya saat skak/evasi)
         end
         ls[i] = s
     end
@@ -964,37 +1383,60 @@ end
 -- ── quiescence ────────────────────────────────────────
 local function qsearch(alpha, beta, ply, qply)
     nodes = nodes + 1
-    if bit32.band(nodes, 255) == 0 then checkTime() end
+    if band(nodes, 255) == 0 then checkTime() end
     if stopped then return 0 end
     if ply >= 120 then return evaluate() end
 
     local us = side
+    local pv = (beta - alpha) > 1
+
+    -- tabel transposisi
+    local ttf, ttt, ttp = 0, 0, 0
+    local base = band(h1, TT_MASK) * 2 + 1
+    local ei = 0
+    if ttK[base] == h2 then ei = base elseif ttK[base + 1] == h2 then ei = base + 1 end
+    if ei ~= 0 then
+        local a = ttA[ei]
+        local m = band(a, 0x7FFF)
+        if m ~= 0 then ttf = band(m, 63) + 1; ttt = band(rshift(m, 6), 63) + 1; ttp = rshift(m, 12) end
+        if not pv then
+            local s = ttS[ei]
+            if s > MATE_BOUND then s = s - ply elseif s < -MATE_BOUND then s = s + ply end
+            local fl = band(rshift(a, 22), 3)
+            if fl == TT_EXACT or (fl == TT_LOWER and s >= beta) or (fl == TT_UPPER and s <= alpha) then
+                return s
+            end
+        end
+    end
+
     local inChk = false
     if qply <= 1 then inChk = attacked(kingSq[us], 3 - us) end
     local best, stand
     if inChk then
         best = -INF
     else
-        stand = evaluate()
+        stand = evaluate(alpha, beta)
         if stand >= beta then return stand end
         if stand > alpha then alpha = stand end
         best = stand
     end
+    local origAlpha = alpha
 
     local n = genMoves(ply, not inChk)
-    scoreMoves(ply, n, 0, 0, 0, false, 0)
+    scoreMovesQ(ply, n, ttf, ttt, ttp)
     local lf, lt, lp, ls = LF[ply], LT[ply], LP[ply], LS[ply]
     local legal = 0
+    local bf, bt, bp = 0, 0, 0
     for i = 1, n do
         pickMove(ply, i, n)
         local f, t, pr = lf[i], lt[i], lp[i]
         local skip = false
         if not inChk then
-            local victim = board[t]
+            if ls[i] < -1000000 then break end            -- sisanya tangkapan rugi (SEE<0)
             if pr == 0 then
+                local victim = board[t]
                 local vq = (victim ~= 0) and VQ[victim] or 100
-                if stand + vq + 200 < alpha then skip = true
-                elseif victim ~= 0 and ls[i] < 1500000 then skip = true end
+                if stand + vq + 200 < alpha then skip = true end
             end
         end
         if not skip then
@@ -1006,9 +1448,10 @@ local function qsearch(alpha, beta, ply, qply)
                 if stopped then return 0 end
                 if score > best then
                     best = score
+                    bf, bt, bp = f, t, pr
                     if score > alpha then
                         alpha = score
-                        if alpha >= beta then return best end
+                        if alpha >= beta then break end
                     end
                 end
             else
@@ -1017,13 +1460,21 @@ local function qsearch(alpha, beta, ply, qply)
         end
     end
     if inChk and legal == 0 then return -MATE + ply end
+
+    local flag
+    if best <= origAlpha then flag = TT_UPPER
+    elseif best >= beta then flag = TT_LOWER
+    else flag = TT_EXACT end
+    local mv = 0
+    if bf ~= 0 then mv = (bf - 1) + (bt - 1) * 64 + bp * 4096 end
+    ttSave(h1, h2, 0, flag, best, mv, ply)
     return best
 end
 
 -- ── search utama (negamax + PVS) ──────────────────────
 local function search(depth, alpha, beta, ply, allowNull)
     nodes = nodes + 1
-    if bit32.band(nodes, 255) == 0 then checkTime() end
+    if band(nodes, 255) == 0 then checkTime() end
     if stopped then return 0 end
     if ply >= MAXPLY then return evaluate() end
 
@@ -1042,47 +1493,67 @@ local function search(depth, alpha, beta, ply, allowNull)
 
     local pv = (beta - alpha) > 1
 
-    -- transposition table
-    local idx = (h1 % TT_SIZE) + 1
+    -- tabel transposisi
     local ttf, ttt, ttp = 0, 0, 0
-    if ttK[idx] == h2 then
-        local m = ttM[idx]
-        if m ~= 0 then
-            ttf = m % 128
-            ttt = math.floor(m / 128) % 128
-            ttp = math.floor(m / 16384)
-        end
-        if ttD[idx] >= depth and not pv then
-            local s = ttS[idx]
-            if s > MATE_BOUND then s = s - ply elseif s < -MATE_BOUND then s = s + ply end
-            local fl = ttF[idx]
-            if fl == TT_EXACT then return s
-            elseif fl == TT_LOWER and s >= beta then return s
-            elseif fl == TT_UPPER and s <= alpha then return s end
+    local ttFlag, ttScore = 0, 0
+    local base = band(h1, TT_MASK) * 2 + 1
+    local ei = 0
+    if ttK[base] == h2 then ei = base elseif ttK[base + 1] == h2 then ei = base + 1 end
+    if ei ~= 0 then
+        local a = ttA[ei]
+        local m = band(a, 0x7FFF)
+        if m ~= 0 then ttf = band(m, 63) + 1; ttt = band(rshift(m, 6), 63) + 1; ttp = rshift(m, 12) end
+        ttFlag = band(rshift(a, 22), 3)
+        ttScore = ttS[ei]
+        if ttScore > MATE_BOUND then ttScore = ttScore - ply elseif ttScore < -MATE_BOUND then ttScore = ttScore + ply end
+        if band(rshift(a, 15), 127) >= depth and not pv then
+            if ttFlag == TT_EXACT then return ttScore
+            elseif ttFlag == TT_LOWER and ttScore >= beta then return ttScore
+            elseif ttFlag == TT_UPPER and ttScore <= alpha then return ttScore end
         end
     end
 
     local staticEval = -INF
-    if not inCheck then
+    local improving = true
+    if inCheck then
+        SE[ply] = -INF
+    else
         staticEval = evaluate()
-        if not pv and depth <= 6 and math.abs(beta) < MATE_BOUND and staticEval - 85 * depth >= beta then
-            return staticEval - 85 * depth
-        end
-        -- null move (hanya kalau punya bidak selain pion/raja)
-        if allowNull and not pv and depth >= 3 and staticEval >= beta and math.abs(beta) < MATE_BOUND then
-            local hasPieces
-            if us == 1 then hasPieces = (cnt[2] + cnt[3] + cnt[4] + cnt[5]) > 0
-            else hasPieces = (cnt[10] + cnt[11] + cnt[12] + cnt[13]) > 0 end
-            if hasPieces then
-                local R = 3 + math.floor(depth / 6)
-                makeNull()
-                PF[ply] = 0; PT[ply] = 0
-                local score = -search(depth - 1 - R, -beta, -beta + 1, ply + 1, false)
-                unmakeNull()
+        SE[ply] = staticEval
+        local prev = -INF
+        if ply >= 2 then prev = SE[ply - 2] end
+        if prev == -INF and ply >= 4 then prev = SE[ply - 4] end
+        improving = (prev == -INF) or (staticEval > prev)
+
+        if not pv and math.abs(beta) < MATE_BOUND then
+            -- razoring
+            if depth <= 3 and staticEval + 250 * depth + 100 <= alpha then
+                local q = qsearch(alpha, beta, ply, 0)
                 if stopped then return 0 end
-                if score >= beta then
-                    if score > MATE_BOUND then score = beta end
-                    return score
+                if q <= alpha then return q end
+            end
+            -- reverse futility
+            if depth <= 7 then
+                local margin = 80 * (depth - (improving and 1 or 0))
+                if staticEval - margin >= beta then return staticEval - margin end
+            end
+            -- null move (hanya kalau punya bidak selain pion/raja)
+            if allowNull and depth >= 3 and staticEval >= beta
+                and not (ttFlag == TT_UPPER and ttScore < beta) then
+                local hasPieces
+                if us == 1 then hasPieces = (cnt[2] + cnt[3] + cnt[4] + cnt[5]) > 0
+                else hasPieces = (cnt[10] + cnt[11] + cnt[12] + cnt[13]) > 0 end
+                if hasPieces then
+                    local R = 3 + depth // 5 + min(2, (staticEval - beta) // 250)
+                    makeNull()
+                    MFR[ply] = 0; MTO[ply] = 0; MPC[ply] = 0
+                    local score = -search(depth - 1 - R, -beta, -beta + 1, ply + 1, false)
+                    unmakeNull()
+                    if stopped then return 0 end
+                    if score >= beta then
+                        if score > MATE_BOUND then score = beta end
+                        return score
+                    end
                 end
             end
         end
@@ -1090,52 +1561,61 @@ local function search(depth, alpha, beta, ply, allowNull)
     if ttf == 0 and depth >= 5 then depth = depth - 1 end   -- IIR
 
     local n = genMoves(ply, false)
-    local pf, pt = PF[ply - 1], PT[ply - 1]
+    local pf, pt, ppc = MFR[ply - 1], MTO[ply - 1], MPC[ply - 1]
     local cm = 0
     if pf > 0 then cm = CMV[(pf - 1) * 64 + pt] end
-    scoreMoves(ply, n, ttf, ttt, ttp, true, cm)
+    local cmhBase = -1
+    if ppc > 0 then cmhBase = (ppc * 64 + pt - 1) * 1024 end
+    local k1, k2 = K1[ply], K2[ply]
+    scoreMoves(ply, n, ttf, ttt, ttp, k1, k2, cm, cmhBase)
     local lf, lt, lp, ls = LF[ply], LT[ply], LP[ply], LS[ply]
-    local qf, qt = QF[ply], QT[ply]
+    local qf, qt, qp = QF[ply], QT[ply], QP[ply]
     local nq = 0
     local hist = HIST[us]
+
+    local lmpLimit = 1e9
+    if depth <= 5 then lmpLimit = improving and LMP_IMP[depth] or LMP_NOT[depth] end
 
     local best = -INF
     local bf, bt, bp = 0, 0, 0
     local origAlpha = alpha
     local legal = 0
-    local k1, k2 = K1[ply], K2[ply]
+    local qcount = 0
 
     for i = 1, n do
         pickMove(ply, i, n)
         local f, t, pr = lf[i], lt[i], lp[i]
+        local sc = ls[i]
+        local mover = board[f]
         local victim = board[t]
-        local isQuiet = (victim == 0 and pr == 0 and not (TYPE[board[f]] == 1 and t == ep and FILE[t] ~= FILE[f]))
+        local isQuiet = (victim == 0 and pr == 0 and not (TYPE[mover] == 1 and t == ep and FILE[t] ~= FILE[f]))
         local key = f * 128 + t
         local isKiller = (key == k1 or key == k2 or key == cm)
-        local sc = ls[i]
+        if isQuiet then qcount = qcount + 1 end
 
-        local skip = false
-        if not pv and not inCheck and isQuiet and legal > 0 and best > -MATE_BOUND then
-            if depth <= 3 and legal >= 4 + depth * depth then skip = true end   -- late move pruning
-        end
-        if not pv and not inCheck and victim ~= 0 and sc < 1500000 and depth <= 3 and legal > 0 and best > -MATE_BOUND then
-            skip = true                                                           -- tangkapan rugi (SEE<0)
+        local skip, futil = false, false
+        if not pv and not inCheck and legal > 0 and best > -MATE_BOUND then
+            if isQuiet then
+                if depth <= 5 and qcount > lmpLimit then skip = true
+                elseif depth <= 4 and see(f, t, 0) < -25 * depth * depth then skip = true
+                elseif depth <= 5 and staticEval + 100 + 90 * depth <= alpha then futil = true end
+            elseif sc < -1000000 and depth <= 5 then
+                skip = true                                   -- tangkapan rugi
+            end
         end
         if not skip then
             makeMove(f, t, pr)
-            PF[ply] = f; PT[ply] = t
+            MFR[ply] = f; MTO[ply] = t; MPC[ply] = mover
             if attacked(kingSq[us], them) then
                 unmakeMove(f, t, pr)
             else
                 legal = legal + 1
-                local givesCheck = false
-                local prune = false
-                if not pv and not inCheck and isQuiet and legal > 1 and depth <= 2
-                    and staticEval + 140 * depth <= alpha and best > -MATE_BOUND then
+                local givesCheck = nil
+                if futil then
                     givesCheck = attacked(kingSq[side], us)
-                    if not givesCheck then prune = true end
+                    if givesCheck then futil = false end
                 end
-                if prune then
+                if futil then
                     unmakeMove(f, t, pr)
                 else
                     local newDepth = depth - 1
@@ -1144,11 +1624,20 @@ local function search(depth, alpha, beta, ply, allowNull)
                         score = -search(newDepth, -beta, -alpha, ply + 1, true)
                     else
                         local r = 0
-                        if depth >= 3 and legal > 3 and isQuiet and not inCheck then
-                            r = LMR[math.min(depth, 64)][math.min(legal, 64)]
+                        if depth >= 3 and not inCheck and (isQuiet or sc < -1000000) then
+                            r = LMR[min(depth, 64)][min(legal, 64)]
                             if pv then r = r - 1 end
+                            if not improving then r = r + 1 end
                             if isKiller then r = r - 1 end
-                            if r < 0 then r = 0 end
+                            if isQuiet then
+                                local hs = hist[(f - 1) * 64 + t]
+                                if cmhBase >= 0 then hs = hs + CMH[cmhBase + mover * 64 + t - 1] end
+                                if hs > 6000 then r = r - 1 elseif hs < -6000 then r = r + 1 end
+                            end
+                            if r > 0 then
+                                if givesCheck == nil then givesCheck = attacked(kingSq[side], us) end
+                                if givesCheck then r = r - 1 end
+                            end
                             if r > newDepth - 1 then r = newDepth - 1 end
                             if r < 0 then r = 0 end
                         end
@@ -1170,23 +1659,20 @@ local function search(depth, alpha, beta, ply, allowNull)
                                 if isQuiet then
                                     if K1[ply] ~= key then K2[ply] = K1[ply]; K1[ply] = key end
                                     if pf > 0 then CMV[(pf - 1) * 64 + pt] = key end
-                                    local bonus = depth * depth
-                                    local hi = (f - 1) * 64 + t
-                                    local v = hist[hi] + bonus
-                                    if v > 16000 then v = 16000 end
-                                    hist[hi] = v
+                                    local bonus = depth * depth * 6
+                                    if bonus > 1800 then bonus = 1800 end
+                                    histUpd(hist, (f - 1) * 64 + t, bonus)
+                                    if cmhBase >= 0 then histUpd(CMH, cmhBase + mover * 64 + t - 1, bonus) end
                                     for j = 1, nq do
-                                        local hj = (qf[j] - 1) * 64 + qt[j]
-                                        local w = hist[hj] - bonus
-                                        if w < -16000 then w = -16000 end
-                                        hist[hj] = w
+                                        histUpd(hist, (qf[j] - 1) * 64 + qt[j], -bonus)
+                                        if cmhBase >= 0 then histUpd(CMH, cmhBase + qp[j] * 64 + qt[j] - 1, -bonus) end
                                     end
                                 end
                                 break
                             end
                         end
                     end
-                    if isQuiet then nq = nq + 1; qf[nq] = f; qt[nq] = t end
+                    if isQuiet then nq = nq + 1; qf[nq] = f; qt[nq] = t; qp[nq] = mover end
                 end
             end
         end
@@ -1201,16 +1687,9 @@ local function search(depth, alpha, beta, ply, allowNull)
     if best <= origAlpha then flag = TT_UPPER
     elseif best >= beta then flag = TT_LOWER
     else flag = TT_EXACT end
-    if ttK[idx] ~= h2 or depth >= ttD[idx] or flag == TT_EXACT then
-        local s = best
-        if s > MATE_BOUND then s = s + ply elseif s < -MATE_BOUND then s = s - ply end
-        if bf == 0 and ttK[idx] == h2 then
-            ttM[idx] = ttM[idx]
-        else
-            ttM[idx] = (bf ~= 0) and (bf + bt * 128 + bp * 16384) or 0
-        end
-        ttK[idx] = h2; ttD[idx] = depth; ttF[idx] = flag; ttS[idx] = s
-    end
+    local mv = 0
+    if bf ~= 0 then mv = (bf - 1) + (bt - 1) * 64 + bp * 4096 end
+    ttSave(h1, h2, depth, flag, best, mv, ply)
     return best
 end
 
@@ -1221,24 +1700,24 @@ local bestF, bestT, bestP, bestScore = 0, 0, 0, 0
 local rootInCheck = false
 
 local function searchRoot(depth, alpha, beta)
-    local us = side
     local best = -INF
     for i = 1, rootN do
         local f, t, pr = rf[i], rt[i], rp[i]
+        local mover = board[f]
         local victim = board[t]
-        local isQuiet = (victim == 0 and pr == 0 and not (TYPE[board[f]] == 1 and t == ep and FILE[t] ~= FILE[f]))
+        local isQuiet = (victim == 0 and pr == 0 and not (TYPE[mover] == 1 and t == ep and FILE[t] ~= FILE[f]))
         makeMove(f, t, pr)
-        PF[0] = f; PT[0] = t
+        MFR[0] = f; MTO[0] = t; MPC[0] = mover
         local newDepth = depth - 1
         local score
         if i == 1 then
             score = -search(newDepth, -beta, -alpha, 1, true)
         else
             local r = 0
-            if depth >= 3 and i > 4 and isQuiet and not rootInCheck then
-                r = 1
-                if i > 12 then r = 2 end
-                if r > newDepth - 1 then r = math.max(0, newDepth - 1) end
+            if depth >= 3 and i > 3 and isQuiet and not rootInCheck then
+                r = LMR[min(depth, 64)][min(i, 64)] - 1
+                if r > newDepth - 1 then r = newDepth - 1 end
+                if r < 0 then r = 0 end
             end
             score = -search(newDepth - r, -alpha - 1, -alpha, 1, true)
             if score > alpha and r > 0 then score = -search(newDepth, -alpha - 1, -alpha, 1, true) end
@@ -1264,23 +1743,6 @@ local function moveToFront(idx)
     rf[1], rt[1], rp[1], rs[1] = f, t, pr, s
 end
 
--- daftar langkah legal di posisi saat ini
-function E.legalMoves()
-    local out = {}
-    local us = side
-    local n = genMoves(0, false)
-    for i = 1, n do
-        local f, t, pr = LF[0][i], LT[0][i], LP[0][i]
-        makeMove(f, t, pr)
-        local ok = not attacked(kingSq[us], 3 - us)
-        unmakeMove(f, t, pr)
-        if ok then out[#out + 1] = { f = f, t = t, p = pr } end
-    end
-    return out
-end
-
-function E.inCheck() return attacked(kingSq[side], 3 - side) end
-
 function E.search(opts)
     opts = opts or {}
     hardCpu  = opts.cpu or 2
@@ -1295,12 +1757,15 @@ function E.search(opts)
     nodes, stopped, haveMove = 0, false, false
     cpuUsed, wallStart = 0, os.clock()
     sliceStart = wallStart
+    ttGen = (ttGen + 1) % 8
     for i = 0, 129 do K1[i] = 0; K2[i] = 0 end
     for c = 1, 2 do
         local h = HIST[c]
-        for i = 1, 4160 do h[i] = math.floor(h[i] / 4) end   -- peluruhan history
+        for i = 1, 4160 do h[i] = h[i] // 2 end   -- peluruhan history
     end
 
+    -- posisi ilegal (raja lawan sedang diserang): jangan dicari
+    if attacked(kingSq[3 - side], side) then return nil end
     rootInCheck = attacked(kingSq[side], 3 - side)
     local moves = E.legalMoves()
     rootN = #moves
@@ -1329,7 +1794,7 @@ function E.search(opts)
             if cpuNow >= softCpu or (os.clock() - wallStart) >= softWall then break end
         end
         local pbMove = bestF * 128 + bestT
-        local alpha, beta, delta = -INF, INF, 28
+        local alpha, beta, delta = -INF, INF, 25
         if d >= 5 then alpha = prev - delta; beta = prev + delta end
         local score
         while true do
@@ -1342,7 +1807,6 @@ function E.search(opts)
                 beta = math.min(INF, score + delta); delta = delta * 2
                 if delta > 400 then beta = INF end
             else break end
-            -- langkah terbaik pindah ke depan agar re-search lebih cepat
             for i = 1, rootN do
                 if rf[i] == bestF and rt[i] == bestT and rp[i] == bestP then moveToFront(i); break end
             end
@@ -1368,10 +1832,13 @@ function E.pv(f0, t0, p0, maxLen)
     local made = {}
     makeMove(f0, t0, p0); made[1] = { f0, t0, p0 }
     for _ = 2, (maxLen or 5) do
-        local idx = (h1 % TT_SIZE) + 1
-        if ttK[idx] ~= h2 or ttM[idx] == 0 then break end
-        local m = ttM[idx]
-        local f, t, pr = m % 128, math.floor(m / 128) % 128, math.floor(m / 16384)
+        local base = band(h1, TT_MASK) * 2 + 1
+        local ei = 0
+        if ttK[base] == h2 then ei = base elseif ttK[base + 1] == h2 then ei = base + 1 end
+        if ei == 0 then break end
+        local m = band(ttA[ei], 0x7FFF)
+        if m == 0 then break end
+        local f, t, pr = band(m, 63) + 1, band(rshift(m, 6), 63) + 1, rshift(m, 12)
         local found = false
         for _, mv in ipairs(E.legalMoves()) do
             if mv.f == f and mv.t == t and mv.p == pr then found = true; break end
@@ -1385,29 +1852,11 @@ function E.pv(f0, t0, p0, maxLen)
 end
 
 function E.clearHash()
-    for i = 1, TT_SIZE do ttK[i] = 0; ttD[i] = -1; ttM[i] = 0 end
+    for i = 1, TT_ENTRIES do ttK[i] = 0; ttA[i] = 0; ttS[i] = 0 end
     for c = 1, 2 do for i = 1, 4160 do HIST[c][i] = 0 end end
     for i = 1, 4160 do CMV[i] = 0 end
-end
-
-E._make = function(f, t, p) makeMove(f, t, p) end
-E._unmake = function(f, t, p) unmakeMove(f, t, p) end
-
--- perft untuk pengujian
-function E.perft(depth)
-    if depth == 0 then return 1 end
-    local total = 0
-    local us = side
-    local n = genMoves(depth, false)
-    local lf, lt, lp = LF[depth], LT[depth], LP[depth]
-    for i = 1, n do
-        makeMove(lf[i], lt[i], lp[i])
-        if not attacked(kingSq[us], 3 - us) then
-            total = total + E.perft(depth - 1)
-        end
-        unmakeMove(lf[i], lt[i], lp[i])
-    end
-    return total
+    for i = 1, #CMH do CMH[i] = 0 end
+    for i = 1, EC_MASK + 1 do ecK[i] = 0 end
 end
 
 -- ── opening book ──────────────────────────────────────
@@ -1514,6 +1963,39 @@ local BOOK_LINES = {
     "c2c4 c7c5 g1f3 g8f6 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7 e1g1 e8g8",
     "g1f3 d7d5 d2d4 g8f6 c1f4 e7e6 e2e3 c7c5 c2c3 b8c6 b1d2 f8d6 f4g3 e8g8 f1d3",
     "g1f3 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 d2d4 e8g8 f1e2 e7e5 e1g1 b8c6",
+    -- tambahan v4: Ruy Lopez
+    "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 e8g8 c2c3 d7d5 e4d5 f6d5 f3e5 c6e5 e1e5 c7c6 d2d3 e7d6 e5e1 d8h4",
+    "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6 c2c3 e8g8 h2h3 c6b8 d2d4 b8d7",
+    "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6 d7c6 e1g1 f7f6 d2d4 e5d4 f3d4 c6c5 d4b3 d8d1 f1d1 c8g4",
+    "e2e4 e7e5 g1f3 b8c6 f1b5 g8f6 d2d3 f8c5 c2c3 e8g8 e1g1 d7d6 b5c6 b7c6 d3d4 c5b6",
+    -- Italia / Dua Kuda / Scotch / Empat Kuda
+    "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d4 e5d4 e1g1 f6e4 f1e1 d7d5 c4d5 d8d5 b1c3 d5a5",
+    "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 c6a5 c4b5 c7c6 d5c6 b7c6 b5e2 h7h6 g5f3 e5e4 f3e5 f8d6",
+    "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 f8c5 c1e3 d8f6 c2c3 g8e7 f1c4 c6e5 c4e2 f6g6",
+    "e2e4 e7e5 g1f3 b8c6 b1c3 g8f6 f1b5 f8b4 e1g1 e8g8 d2d3 d7d6 c1g5 b4c3 b2c3 d8e7 f1e1 c6d8 d3d4 d8e6",
+    -- Sisilia
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1g5 e7e6 f2f4 f8e7 d1f3 d8c7 e1c1 b8d7",
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6 c1e3 f8g7 f2f3 e8g8 d1d2 b8c6 f1c4 c8d7 e1c1 a8c8",
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e6 f1e2 a7a6 e1g1 d8c7 f2f4 b8c6 c1e3 f8e7",
+    "e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 b8c6 b1c3 d8c7 c1e3 a7a6 f1e2 g8f6 e1g1 f8b4",
+    "e2e4 c7c5 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7 d2d3 d7d6 c1e3 e7e6 d1d2 g8e7",
+    -- Prancis / Caro-Kann / Alekhine
+    "e2e4 e7e6 d2d4 d7d5 b1d2 c7c5 e4d5 e6d5 g1f3 b8c6 f1b5 f8d6 d4c5 d6c5 e1g1 g8e7",
+    "e2e4 c7c6 d2d4 d7d5 e4e5 c8f5 g1f3 e7e6 f1e2 c6c5 e1g1 b8c6 c2c3 g8e7",
+    "e2e4 c7c6 d2d4 d7d5 b1d2 d5e4 d2e4 b8d7 e4g5 g8f6 f1d3 e7e6 g1f3 f8d6",
+    "e2e4 g8f6 e4e5 f6d5 d2d4 d7d6 g1f3 c8g4 f1e2 e7e6 e1g1 f8e7 c2c4 d5b6",
+    -- Gambit Ratu / India
+    "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c4d5 e6d5 c1g5 f8e7 e2e3 e8g8 f1d3 b8d7 d1c2 f8e8",
+    "d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 e7e6 e2e3 b8d7 f1d3 d5c4 d3c4 b7b5 c4d3 a7a6 e3e4 c6c5",
+    "d2d4 g8f6 c2c4 e7e6 g2g3 d7d5 f1g2 f8e7 g1f3 e8g8 e1g1 d5c4 d1c2 a7a6 c2c4 b7b5 c4c2 c8b7",
+    "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 d1c2 e8g8 a2a3 b4c3 c2c3 b7b6 c1g5 c8b7 e2e3 d7d6",
+    "d2d4 g8f6 c2c4 e7e6 g1f3 b7b6 a2a3 c8b7 b1c3 d7d5 c4d5 f6d5 e2e3 f8e7",
+    "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 f2f3 e8g8 c1e3 e7e5 g1e2 c7c6 d1d2 b8d7",
+    "d2d4 g8f6 c2c4 c7c5 d4d5 e7e6 b1c3 e6d5 c4d5 d7d6 e2e4 g7g6 g1f3 f8g7 f1e2 e8g8 e1g1 f8e8",
+    "d2d4 f7f5 g2g3 g8f6 f1g2 e7e6 g1f3 f8e7 e1g1 e8g8 c2c4 d7d6 b1c3 d8e8",
+    -- Inggris / Reti
+    "c2c4 e7e5 b1c3 b8c6 g2g3 g7g6 f1g2 f8g7 e2e3 d7d6 g1e2 g8e7 e1g1 e8g8",
+    "g1f3 d7d5 c2c4 d5d4 e2e3 c7c5 e3d4 c5d4 d2d3 b8c6 g2g3 g8f6 f1g2 e7e5",
 }
 
 do
@@ -1631,7 +2113,7 @@ local function createUI()
     header.Parent           = frame
     Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
 
-    makeLabel(header, "♟  GRANDMASTER AI v3", Enum.Font.GothamBold, 14, hex(70, 220, 120),
+    makeLabel(header, "♟  GRANDMASTER AI v4", Enum.Font.GothamBold, 14, hex(70, 220, 120),
         UDim2.new(0, 12, 0, 0), UDim2.new(1, -80, 1, 0))
     local btnMin   = makeButton(header, "─", UDim2.new(1, -68, 0, 6), UDim2.new(0, 28, 0, 28), hex(35, 35, 50), hex(180, 180, 200))
     local btnClose = makeButton(header, "✕", UDim2.new(1, -36, 0, 6), UDim2.new(0, 28, 0, 28), hex(160, 40, 40), hex(255, 255, 255))
@@ -1961,6 +2443,7 @@ local function processJob(job, isLast)
     -- riwayat partai (untuk deteksi pengulangan)
     if pos.full < lastFull or (pos.full == 1 and pos.turn == 1 and pos.half == 0) then
         hist1, hist2, lastKey = {}, {}, nil
+        Engine.clearHash()                       -- partai baru: bersihkan tabel & history
     end
     lastFull = pos.full
     if key ~= lastKey then
@@ -2249,4 +2732,4 @@ E.btnExec.MouseLeave:Connect(function()
     end
 end)
 
-print("[Chess GM v3] Siap! Engine mandiri aktif (buku pembuka + pencarian berbasis waktu).")
+print("[Chess GM v4] Siap! Engine mandiri aktif (buku pembuka + pencarian berbasis waktu).")
