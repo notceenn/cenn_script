@@ -1,4 +1,4 @@
--- GATAA - ALAM VOICE CATCH (Anti-Slip Working + Mobile Compact)
+-- GATAA - ALAM VOICE CATCH (Client-Side Only Anti-Slip + Mobile Compact)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local VirtualUser = game:GetService("VirtualUser")
@@ -187,7 +187,7 @@ local function startCatch()
     end)
 end
 
--- ================= ANTI SLIP INSTANT 0.01s (PERSIS YANG WORK) =================
+-- ================= ANTI SLIP (100% CLIENT-SIDE, NO REMOTE) =================
 local antiConn = nil
 local stateConn = nil
 local lastFix = 0
@@ -234,45 +234,6 @@ local function disableRagdollStates(hum, disable)
         hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, not disable)
         hum:SetStateEnabled(Enum.HumanoidStateType.Physics, not disable)
         hum:SetStateEnabled(Enum.HumanoidStateType.GettingUp, not disable)
-    end)
-end
-
--- Bypass PisangService:SetAntiSlip(true) pakai Promise
-local function bypassPisang()
-    pcall(function()
-        local Knit = require(ReplicatedStorage.Packages.Knit)
-        task.spawn(function()
-            local waited = 0
-            while waited < 15 do
-                task.wait(1)
-                waited = waited + 1
-                local ok, svc = pcall(function()
-                    return Knit.GetService("PisangService")
-                end)
-                if ok and svc then
-                    local ok2, promise = pcall(function()
-                        return svc:SetAntiSlip(true)
-                    end)
-                    if ok2 and promise then
-                        if typeof(promise.andThen) == "function" then
-                            promise:andThen(function(res)
-                                print("[PISANG] SetAntiSlip response:", res)
-                            end):catch(function(err)
-                                warn("[PISANG] SetAntiSlip error:", err)
-                            end)
-                        else
-                            print("[PISANG] SetAntiSlip dipanggil (non-promise):", promise)
-                        end
-                    else
-                        warn("[PISANG] Gagal panggil SetAntiSlip:", promise)
-                    end
-                    break
-                end
-            end
-            if waited >= 15 then
-                warn("[PISANG] PisangService tidak ditemukan setelah 15 detik")
-            end
-        end)
     end)
 end
 
@@ -325,9 +286,7 @@ local function setAntiRagdoll(enabled)
         if hum then disableRagdollStates(hum, enabled) end
         if enabled then forceUpright(char) end
     end
-    if enabled then
-        bypassPisang()
-    end
+    -- ❌ TIDAK ADA bypassPisang() — 100% client-side
 end
 
 -- ================= UI MOBILE COMPACT =================
@@ -491,7 +450,7 @@ AntiRagdollBtn.MouseButton1Click:Connect(function()
         AntiRagdollBtn.Text = "🛡  ANTI-SLIP: ON"
         AntiRagdollBtn.BackgroundColor3 = BTNBGON
         AntiRagdollBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-        print("[ANTI-SLIP] ON")
+        print("[ANTI-SLIP] ON (client-side only)")
     else
         AntiRagdollBtn.Text = "🛡  ANTI-SLIP: OFF"
         AntiRagdollBtn.BackgroundColor3 = BTNBG
@@ -515,12 +474,10 @@ hookCatchCounter()
 local function initChar(char)
     task.wait(1)
     setupAntiSlip(char)
-    if antiRagdollEnabled then
-        bypassPisang()
-    end
+    -- ❌ TIDAK ADA bypassPisang() di sini
 end
 
 initChar(LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait())
 LocalPlayer.CharacterAdded:Connect(initChar)
 
-print("[GATAA] ALAM VOICE CATCH loaded! (Anti-Slip Working + Mobile Compact)")
+print("[GATAA] ALAM VOICE CATCH loaded! (Client-Side Anti-Slip only, no remote)")
